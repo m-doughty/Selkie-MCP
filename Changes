@@ -2,6 +2,8 @@ Revision history for Selkie::MCP
 
 {{$NEXT}}
 
+0.1.0  2027-01-01T18:30:46Z
+
     - Requires Selkie 0.99.0 or later.
 
     - Requires JSON::Fast 0.21.0 or later (zef:timo). 0.19 (cpan:TIMOTIMO)
