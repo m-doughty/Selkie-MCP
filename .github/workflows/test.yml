@@ -1,0 +1,165 @@
+name: test
+
+on:
+  push:
+    branches:
+      - '*'
+    tags-ignore:
+      - '*'
+  pull_request:
+
+env:
+  TERM: xterm
+  COLORTERM: truecolor
+  LANG: en_US.UTF-8
+  LC_ALL: en_US.UTF-8
+
+jobs:
+  test-linux:
+    name: Linux / ${{ matrix.raku-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 2026.07: last legacy-frontend release. 2026.09: RakuAST is the default.
+        raku-version: ['2026.07', '2026.09']
+    steps:
+      - uses: actions/checkout@v6
+
+      # Selkie is a dependency, and installing it pulls
+      # Notcurses::Native, which builds notcurses from source during
+      # install. It needs cmake, pkg-config, ncurses headers, deflate,
+      # unistring, and ffmpeg. See Notcurses-Native's own workflow for
+      # the canonical list.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            pkg-config \
+            libncurses-dev \
+            libunistring-dev \
+            libdeflate-dev \
+            libavformat-dev \
+            libavcodec-dev \
+            libavdevice-dev \
+            libavutil-dev \
+            libswscale-dev
+
+      - uses: Raku/setup-raku@v1
+        with:
+          raku-version: ${{ matrix.raku-version }}
+
+      - name: Install Raku dependencies
+        run: zef install --/test --test-depends --deps-only .
+
+      - name: Install App::Prove6
+        run: zef install --/test App::Prove6
+
+      - name: Run tests
+        run: prove6 -I. t
+
+  test-macos:
+    name: macOS / ${{ matrix.raku-version }}
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 2026.07: last legacy-frontend release. 2026.09: RakuAST is the default.
+        raku-version: ['2026.07', '2026.09']
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install system dependencies
+        run: |
+          brew install \
+            cmake \
+            pkg-config \
+            ffmpeg \
+            ncurses \
+            libunistring \
+            libdeflate
+
+      - uses: Raku/setup-raku@v1
+        with:
+          raku-version: ${{ matrix.raku-version }}
+
+      - name: Install Raku dependencies
+        run: zef install --/test --test-depends --deps-only .
+
+      - name: Install App::Prove6
+        run: zef install --/test App::Prove6
+
+      - name: Run tests
+        run: prove6 -I. t
+
+  test-windows:
+    name: Windows / ${{ matrix.raku-version }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 2026.07: last legacy-frontend release. 2026.09: RakuAST is the default.
+        raku-version: ['2026.07', '2026.09']
+    defaults:
+      run:
+        shell: 'msys2 {0}'
+    steps:
+      - uses: actions/checkout@v6
+
+      # Rakudo first so msys2 (below) can inherit PATH including raku/zef.
+      - uses: Raku/setup-raku@v1
+        with:
+          raku-version: ${{ matrix.raku-version }}
+
+      # MSYS2 UCRT64 -- native Windows DLLs via mingw-w64 GCC. Upstream
+      # notcurses only supports Windows through this toolchain, and
+      # Notcurses::Native arrives here as a dependency of Selkie.
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          path-type: inherit
+          install: >-
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-libdeflate
+            mingw-w64-ucrt-x86_64-libunistring
+            mingw-w64-ucrt-x86_64-ncurses
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-toolchain
+
+      # zef's fallback extractors (tar, unzip) fail on Windows when
+      # handling the mixed-separator temp paths it generates
+      # (`D:\...\tmp/.zef...`) -- Notcurses::Native's tarball never
+      # unpacks. Sidestep by fetching + installing it from source first;
+      # when the deps-only resolver then runs, it sees Notcurses::Native
+      # already satisfied and skips the download.
+      - name: Install Notcurses::Native from source
+        run: |
+          cd ..
+          git clone --depth=1 https://github.com/m-doughty/Notcurses-Native.git
+          cd Notcurses-Native
+          zef install --/test .
+
+      - name: Install remaining Raku dependencies
+        run: zef install --/test --test-depends --deps-only .
+
+      - name: Verify install
+        run: zef install --/test .
+
+      # pwsh, not the job's msys2 default shell: under MSYS2, TMPDIR=/tmp
+      # makes Rakudo report $*TMPDIR as a Windows path that zef then
+      # extends with forward slashes, and its git/tar extractor plugins
+      # fail on the resulting mixed-separator path.
+      - name: Install App::Prove6
+        shell: pwsh
+        run: zef install --/test App::Prove6
+
+      # The whole suite, not a hand-picked subset. t/01 exercises the
+      # Windows half of the CSPRNG twin -- BCryptGenRandom from
+      # bcrypt.dll -- which no other job can reach, and t/04 through t/06
+      # bind and rebind loopback ports, which is where Windows socket
+      # behaviour differs most from POSIX.
+      - name: Run tests
+        run: prove6 -I. t

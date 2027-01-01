@@ -1,0 +1,18 @@
+{
+  "name": "Selkie::MCP",
+  "auto-scan-packages": false,
+  "badges": [
+    "github-actions/test.yml"
+  ],
+  "readme-from-pod": {
+    "filename": "docs/Readme.rakudoc"
+  },
+  "ci": {
+    "required-workflows": [
+      {
+        "workflow": "test.yml",
+        "jobs": []
+      }
+    ]
+  }
+}

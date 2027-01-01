@@ -1,0 +1,168 @@
+use Test;
+use lib 'lib';
+
+use Selkie::MCP::Token;
+
+# The token is the only thing standing between a live application's
+# state and every other process on the machine, so all three subs are
+# held to a security standard rather than a "does it round-trip" one:
+# the entropy must come from a CSPRNG, the file must not be readable by
+# anybody else, and the comparison must not leak the secret through how
+# long it takes.
+#
+# random-hex has two implementations -- /dev/urandom and, on Windows,
+# BCryptGenRandom -- and this file exercises whichever one the platform
+# it is running on selects. Neither is skipped anywhere; CI runs the
+# same assertions on Linux, macOS and Windows, so the twin that is not
+# in use here is covered by the job that is.
+
+plan 6;
+
+my $sandbox = $*TMPDIR.add("selkie-mcp-token-{$*PID}-{(^1_000_000).pick}");
+LEAVE {
+	# Deepest first, so directories are empty when they are removed.
+	if $sandbox.d {
+		for $sandbox.dir(:!all).sort.reverse -> $entry {
+			if $entry.d {
+				try { .unlink for $entry.dir };
+				try $entry.rmdir;
+			}
+			else {
+				try $entry.unlink;
+			}
+		}
+		try $sandbox.rmdir;
+	}
+}
+
+subtest 'random-hex produces the right shape, and different bytes each time' => {
+	plan 6;
+
+	my $token = random-hex(32);
+	is $token.chars, 64, '32 bytes is 64 hex characters';
+	ok $token ~~ / ^ <[0..9a..f]> ** 64 $ /,
+		'and every one of them is a lowercase hex digit';
+
+	is random-hex(1).chars, 2, 'one byte is two characters';
+	is random-hex(64).chars, 128, 'and sixty-four bytes is one hundred and twenty-eight';
+
+	# Not a proof of randomness -- nothing here could be -- but a
+	# constant generator, a mis-seeded one, or a stub that forgot to
+	# read the device all fail it immediately.
+	my @draws = (^16).map({ random-hex(32) });
+	is @draws.Set.elems, 16, 'sixteen draws are sixteen different tokens';
+
+	# A byte histogram over 4 KiB: a generator stuck on one value, or one
+	# that only ever emits ASCII, cannot produce this spread.
+	my $bulk = random-hex(4096);
+	my %seen;
+	%seen{$bulk.substr($_ * 2, 2)}++ for ^4096;
+	ok %seen.elems > 200,
+		"4 KiB covers most of the byte range ({%seen.elems} distinct values)";
+};
+
+subtest 'random-hex refuses a size that cannot mean anything' => {
+	plan 3;
+
+	dies-ok { random-hex(0) }, 'zero bytes is not a token';
+	dies-ok { random-hex(-1) }, 'and neither is a negative count';
+
+	my $why = (try random-hex(0)) // $!.message;
+	ok $why.contains('0'),
+		"the message names the value it was given: $why";
+};
+
+subtest 'load-or-create writes once and reads for ever after' => {
+	plan 6;
+
+	# A path two directories deep that does not exist yet: creating the
+	# parent is part of the contract, because the app's data home may
+	# not have been made when the token is first wanted.
+	my $file = $sandbox.add('nested/deeper/mcp-token');
+	nok $file.e, 'the file is not there to begin with';
+
+	my $first = load-or-create($file);
+	is $first.chars, 64, 'a fresh 32-byte token comes back';
+	ok $file.e, 'and the file it was written to now exists';
+
+	is load-or-create($file), $first, 'a second call reuses it verbatim';
+	is $file.slurp.trim, $first, 'and what is on disk is what was returned';
+
+	my $wide = load-or-create($sandbox.add('wide-token'), bytes => 64);
+	is $wide.chars, 128, ':bytes widens the token';
+};
+
+subtest 'the token file is only readable by its owner' => {
+	plan 2;
+
+	my $file = $sandbox.add('mode-check/mcp-token');
+	my $token = load-or-create($file);
+
+	if $*DISTRO.is-win {
+		# Windows has no POSIX mode bits to assert on -- .chmod there can
+		# only toggle the read-only attribute, so the module does not
+		# call it and the file is protected by the user profile's ACL.
+		# What is still worth proving on Windows is that the file the
+		# module wrote is a real, readable, non-directory file whose
+		# contents survive a round trip: a token that cannot be read
+		# back is a login the user cannot repeat.
+		ok $file.e && $file.f && $file.r,
+			'the token file exists and is a readable file';
+		is load-or-create($file), $token,
+			'and reads back identically on a second call';
+	}
+	else {
+		is $file.mode.Str, '0600',
+			'the file is created rw for the owner and nothing for anybody else';
+		ok $file.r, 'and the owner can still read it';
+	}
+};
+
+subtest 'load-or-create refuses to guess about a file it did not write' => {
+	plan 5;
+
+	my $file = $sandbox.add('corrupt/mcp-token');
+	my $good = load-or-create($file);
+
+	# Whitespace is forgiven: an editor that added a trailing newline
+	# has not corrupted anything.
+	$file.spurt("  $good\n");
+	is load-or-create($file), $good, 'surrounding whitespace is trimmed away';
+
+	# Anything else is not. Overwriting would lock out a client that was
+	# working five minutes ago and tell nobody why.
+	$file.spurt('this is not a token');
+	my $threw = (try load-or-create($file)) // $!;
+	ok $threw ~~ Exception, 'a file that is not hex is an error, not a rewrite';
+	ok $threw.message.contains($file.absolute),
+		'and the message names the file';
+
+	$file.spurt('abc');
+	dies-ok { load-or-create($file) },
+		'an odd number of hex digits is not a token either';
+
+	# An empty file is the one case that IS overwritten: it is what a
+	# half-finished first run leaves behind, and there is nothing there
+	# to lose.
+	$file.spurt('');
+	is load-or-create($file).chars, 64, 'an empty file is filled in';
+};
+
+subtest 'constant-time-eq is a truth table with no early exit' => {
+	plan 9;
+
+	ok constant-time-eq('abc', 'abc'), 'equal strings compare equal';
+	nok constant-time-eq('abc', 'abd'), 'a difference in the last byte is caught';
+	nok constant-time-eq('abc', 'zbc'), 'and so is one in the first';
+
+	ok constant-time-eq('', ''), 'two empty strings are equal';
+	nok constant-time-eq('a', ''), 'a non-empty string is not the empty one';
+	nok constant-time-eq('', 'a'), 'and the comparison is symmetric about that';
+
+	nok constant-time-eq('abc', 'abcd'), 'a prefix is not a match';
+	nok constant-time-eq('abcd', 'abc'), 'nor is a superstring';
+
+	# The value on one side comes off the wire and may be anything at
+	# all, so the comparison runs on UTF-8 bytes rather than characters.
+	ok constant-time-eq('café ☕', 'café ☕'), 'non-ASCII compares as its bytes';
+};

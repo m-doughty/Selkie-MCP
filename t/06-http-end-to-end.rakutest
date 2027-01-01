@@ -1,0 +1,189 @@
+use Test;
+use lib 'lib';
+
+use JSON::Fast;
+use MCP::Client;
+
+use Selkie::Store;
+use Selkie::Test::Store;
+
+use Selkie::MCP::Bridge;
+use Selkie::MCP::Endpoint;
+use Selkie::MCP::Test::Kit;
+
+# The whole thing, end to end, through a real MCP client: connect over
+# Streamable HTTP with a bearer token, list the catalog, call the tools,
+# and get answers that were computed on the store's own thread while the
+# client was waiting.
+#
+# A background thread plays the application's run loop -- it does
+# nothing but tick the store -- because that is the only thing that
+# makes any of this work. Without it every call would time out, which is
+# itself worth knowing: the last subtest stops ticking and proves it.
+
+plan 6;
+
+constant TOKEN = '9182736450abcdefabcdef0192837465';
+constant TIMEOUT = 60;
+
+sub free-port(--> Int) {
+	for ^40 {
+		my $port = (21000 .. 39000).pick;
+		my $probe = try IO::Socket::INET.new(
+			:listen, :localhost<127.0.0.1>, :localport($port),
+		);
+		next unless $probe.defined;
+		try $probe.close;
+		return $port;
+	}
+	die 'Could not find a free loopback port in 40 attempts';
+}
+
+#| Run $body on a worker and give up loudly rather than hanging CI: an
+#| MCP client call is a blocking round trip, and a rendezvous bug would
+#| otherwise show up as a job that never finishes.
+sub bounded(&body, Str:D $what) {
+	my $p = start { body() };
+	await Promise.anyof($p, Promise.in(TIMEOUT));
+	die "Timed out after {TIMEOUT}s waiting for $what"
+		if $p.status === Planned;
+	$p.result;
+}
+
+my $store  = mock-store;
+my $bridge = Selkie::MCP::Bridge.new(timeout => 10);
+$bridge.register($store);
+$bridge.plug(Selkie::MCP::Test::Kit.new);
+
+sub boot(--> List) {
+	my $last;
+	for ^5 {
+		my $port = free-port;
+		my $ep = Selkie::MCP::Endpoint.new(
+			:$bridge,
+			name         => 'e2e-test',
+			version      => '4.5.6',
+			instructions => 'A test kit. Nothing here means anything.',
+			token        => TOKEN,
+			:$port,
+		);
+		my $threw = (try { $ep.start; Nil }) // $!;
+		return ($ep, $port) without $threw;
+		$last = $threw;
+	}
+	die "Could not start an endpoint on any of 5 ports: {$last.message}";
+}
+
+my ($endpoint, $port) = boot();
+
+# The application's run loop, in one line: nothing but ticks.
+my $ticking = True;
+my $ticker  = start { while $ticking { $store.tick; sleep 0.01 } };
+
+LEAVE {
+	$ticking = False;
+	try await Promise.anyof($ticker, Promise.in(5));
+	try $endpoint.stop;
+}
+
+my $client = MCP::Client.connect-http(
+	url     => $endpoint.url,
+	headers => { Authorization => "Bearer {TOKEN}" },
+);
+LEAVE { try $client.close }
+
+subtest 'the catalog crosses the wire intact' => {
+	plan 4;
+
+	my @tools = bounded({ $client.list-tools }, 'the tool list');
+
+	is-deeply @tools.map(*<name>).sort.List,
+		<kit_boom kit_count kit_echo kit_slow>.List,
+		'every plugged tool is listed, under its prefix';
+
+	my %echo = @tools.first(*<name> eq 'kit_echo');
+	is %echo<description>, 'Return the text argument in a one-key object.',
+		'with the description the toolkit wrote';
+	is-deeply %echo<inputSchema><required>.List, ('text',).List,
+		'and a schema that says which argument is required';
+	is %echo<annotations><readOnlyHint>, True,
+		'the read-only annotation reaches the client, so a host may batch';
+};
+
+subtest 'a call is answered from the loop thread while the client waits' => {
+	plan 3;
+
+	my %result = bounded({ $client.call-tool('kit_echo', { text => 'over http' }) },
+						 'an echo call');
+
+	nok %result<isError>, 'not an error';
+	is-deeply %result<structuredContent>.Hash, { text => 'over http' },
+		'structuredContent is typed data, computed on the store thread';
+	is-deeply from-json(%result<content>[0]<text>), { text => 'over http' },
+		'and the text block carries the same thing as JSON';
+};
+
+subtest 'calls are serialised through one store thread, in order' => {
+	plan 2;
+
+	# One line: a postfix subscript that starts a new line parses as a
+	# fresh term, not as a subscript on what came before.
+	my @counts = (^3).map({
+		my %r = bounded({ $client.call-tool('kit_count', {}) }, 'a count call');
+		%r<structuredContent><n>;
+	});
+
+	is-deeply @counts.List, (1, 2, 3).List,
+		'three round trips saw three consecutive counts';
+	is $bridge.pending-count, 0, 'and nothing is left parked';
+};
+
+subtest 'a failing query is an isError result, not a broken connection' => {
+	plan 3;
+
+	my %boom = bounded({ $client.call-tool('kit_boom', {}) }, 'a failing call');
+
+	is %boom<isError>, True, 'the client is told the call failed';
+	is %boom<content>[0]<text>, 'boom', 'with the query\'s own message';
+
+	# The connection has to survive it: an agent that gets one error is
+	# going to ask something else next.
+	nok bounded({ $client.call-tool('kit_echo', { text => 'still here' }) },
+				'a call after the failing one')<isError>,
+		'and the next call on the same client still works';
+};
+
+subtest 'an unknown tool is refused by the server, not by the bridge' => {
+	plan 1;
+
+	# MCP::Server answers a JSON-RPC error for a name it does not have,
+	# which the client raises rather than returning -- so the bridge's
+	# own "no such tool" refusal is only reachable from inside a process
+	# that calls ask() directly (t/03 covers that path).
+	my $threw = bounded(
+		{ (try $client.call-tool('kit_nope', {})) // $! },
+		'an unknown tool call',
+	);
+	ok $threw ~~ Exception, 'calling a tool that does not exist is an error';
+};
+
+subtest 'without a ticking loop, a call times out rather than hanging' => {
+	plan 3;
+
+	# Stop playing the run loop. This is what a wedged or shutting-down
+	# application looks like from the outside, and the client must get an
+	# answer rather than a stalled connection.
+	$ticking = False;
+	await Promise.anyof($ticker, Promise.in(5));
+
+	my $at = now;
+	my %result = bounded({ $client.call-tool('kit_echo', { text => 'anyone?' }) },
+						 'a call against a stopped loop');
+	my $took = now - $at;
+
+	is %result<isError>, True, 'the call comes back as an error';
+	ok %result<content>[0]<text>.contains('did not answer'),
+		"naming what went wrong: {%result<content>[0]<text>}";
+	ok $took < 30,
+		"and it came back in {$took.round(0.1)}s, on the bridge's own budget";
+};

@@ -1,0 +1,254 @@
+use Test;
+use lib 'lib';
+
+use JSON::Fast;
+
+use Selkie::MCP;
+
+# The distribution's own housekeeping -- the things that are true of the
+# repository rather than of any one module, and that nothing else in the
+# suite would notice going wrong:
+#
+#   * `META6.json`'s `provides` and `lib/` agree, in both directions. A
+#     module missing from `provides` is invisible to an installed copy
+#     of the dist: `zef install` puts the file nowhere, `use` fails, and
+#     every test here still passes because tests run against `-Ilib`.
+#     `dist.ini` sets `AutoScanPackages enabled = false`, so nothing
+#     regenerates the list -- adding a module means adding a line by
+#     hand, and forgetting is silent.
+#   * `depends` names every distribution this one actually `use`s.
+#     Leaning on a transitive dependency works until the module in the
+#     middle drops it.
+#   * Every module loads, together, in one process. An export collision
+#     between two of them is invisible to a test that only ever loads
+#     one.
+#   * Every module carries Pod. `mi6 build` regenerates README.md and
+#     docs/ from it, so a module without any ships as a blank page.
+#   * The umbrella stays free of imports, which is what keeps Cro off an
+#     application's boot path.
+
+plan 6;
+
+my constant META = 'META6.json';
+
+# Modules that ship with Rakudo itself and so are never `depends`
+# entries. Kept explicit and short: a longer list would start hiding
+# real omissions.
+my constant CORE-MODULES = <NativeCall Test lib nqp experimental>.Set;
+
+# The -I flags this run was started with, so the child process below can
+# find Selkie and MCP::Server wherever the caller had them.
+my @incs = $*REPO.repo-chain
+	.grep({ .^name eq 'CompUnit::Repository::FileSystem' })
+	.map({ '-I' ~ .prefix.absolute });
+
+sub lib-modules(--> Hash) {
+	my %found;
+	sub walk($dir) {
+		for $dir.dir.sort -> $entry {
+			next if $entry.basename.starts-with('.');
+			if $entry.d { walk($entry) }
+			elsif $entry.Str.ends-with('.rakumod') {
+				# .relative speaks the native separator -- backslashes on
+				# Windows -- while META6 `provides` paths are
+				# forward-slash by spec. Normalise here, at the one seam.
+				my $rel = $entry.relative.subst('\\', '/', :g);
+				%found{
+					$rel.subst(/^ 'lib/' /, '')
+						.subst(/ '.rakumod' $ /, '')
+						.subst('/', '::', :g)
+				} = $rel;
+			}
+		}
+	}
+	walk('lib'.IO);
+	%found;
+}
+
+#| Anything under lib/ that is not a module. The set comparisons below
+#| only ever see .rakumod files, so a typo'd extension is invisible to
+#| both of them -- and everything under lib/ ships.
+sub lib-strays(--> List) {
+	my @strays;
+	sub walk($dir) {
+		for $dir.dir.sort -> $entry {
+			next if $entry.basename.starts-with('.');
+			if $entry.d { walk($entry) }
+			elsif !$entry.Str.ends-with('.rakumod') {
+				@strays.push($entry.relative.subst('\\', '/', :g));
+			}
+		}
+	}
+	walk('lib'.IO);
+	@strays.sort.List;
+}
+
+#|( The module names a source file imports, whatever the spelling.
+
+    Pod is stripped first: every module here opens with a SYNOPSIS whose
+    example code is full of `use` lines that are documentation, not
+    dependencies, and counting those would make this check say whatever
+    the docs happened to mention.
+
+    What is left is matched only at column zero, which is where a real
+    import statement lives in every file in this distribution -- the
+    example code inside declarator blocks (`#|( ... )`) is indented, so
+    it cannot be mistaken for one either. )
+sub imports-of(Str $source --> List) {
+	my Bool $in-pod = False;
+	my @code;
+	for $source.lines -> $line {
+		if $line.starts-with('=begin pod') { $in-pod = True; next }
+		if $line.starts-with('=end pod')   { $in-pod = False; next }
+		next if $in-pod;
+		@code.push: $line;
+	}
+
+	@code
+		.map({ $_ ~~ / ^ ['use'|'need'|'require'] \s+
+						$<name>=[ <[A..Za..z_]> <[\w:]>* ] / })
+		.grep(*.so)
+		.map({ ~.<name> })
+		.unique
+		.sort
+		.List;
+}
+
+#| The distribution name out of a `depends` entry, adverbs stripped.
+sub dist-name(Str $entry --> Str) {
+	$entry ~~ / ^ $<name>=[ .+? ] ':' <[a..z]>+ '<' / ?? ~$<name> !! $entry;
+}
+
+my %fs       = lib-modules();
+my %meta     = from-json(META.IO.slurp);
+my %provides = %meta<provides>;
+
+subtest 'META6 provides and lib/ describe the same distribution' => {
+	plan 6;
+
+	is Selkie::MCP::VERSION.Str, %meta<version>,
+		'Selkie::MCP::VERSION agrees with META6 -- a caller recording what '
+		  ~ 'it was built against gets nothing from a constant that drifted';
+	is %meta<name>, 'Selkie::MCP', 'the dist is named for its umbrella module';
+	is %meta<auth>, 'zef:apogee', 'and carries its author id';
+
+	is-deeply (%fs.keys (-) %provides.keys).keys.sort.List, ().List,
+		'every module under lib/ is in provides -- one that is not installs '
+		  ~ 'nowhere and only fails for the user';
+	is-deeply (%provides.keys (-) %fs.keys).keys.sort.List, ().List,
+		'and every provides entry names a file that exists';
+
+	my @mismatched = %provides.keys.sort.grep({
+		%fs{$_}:exists && %fs{$_} ne %provides{$_}
+	});
+	is-deeply @mismatched.List, ().List, 'with each pointing at its own path';
+};
+
+subtest 'lib/ holds nothing but modules' => {
+	plan 1;
+
+	is-deeply lib-strays(), ().List,
+		'a typo\'d extension is invisible to the set comparisons above and '
+		  ~ 'still ships in the tarball';
+};
+
+subtest 'every module this dist uses is a dependency it declares' => {
+	plan 3;
+
+	my @declared = %meta<depends>.map({ dist-name($_) });
+	my @test-declared = %meta<test-depends>.map({ dist-name($_) });
+
+    #| True when some declared distribution owns $module's namespace.
+	sub covered(Str $module, @names --> Bool) {
+		so @names.first({ $module eq $_ || $module.starts-with("$_\::") });
+	}
+
+	my @external = %fs.values
+		.map({ imports-of($_.IO.slurp) })
+		.flat
+		.unique
+		.grep({ !.starts-with('Selkie::MCP') })
+		.grep({ !CORE-MODULES{$_} })
+		.sort;
+
+	ok @external.elems >= 4,
+		"lib/ imports {@external.elems} external modules: {@external.join(', ')}";
+
+	my @undeclared = @external.grep({ !covered($_, @declared) });
+	is-deeply @undeclared.List, ().List,
+		'each of them belongs to a declared dependency -- never lean on a '
+		  ~ 'transitive one';
+
+	# Tests import more than lib/ does; whatever they add must be in
+	# test-depends or depends.
+	my @test-external = 't'.IO.dir.grep(*.Str.ends-with('.rakutest'))
+		.map({ imports-of($_.slurp) })
+		.flat
+		.unique
+		.grep({ !.starts-with('Selkie::MCP') })
+		.grep({ !CORE-MODULES{$_} })
+		.grep({ !covered($_, @declared) && !covered($_, @test-declared) })
+		.sort;
+	is-deeply @test-external.List, ().List,
+		'and so does everything t/ imports';
+};
+
+subtest 'every module in provides loads, all in one process' => {
+	plan 2;
+
+	# One process, not seven: two modules whose `is export` lists collide
+	# compile fine on their own and only break the application, which
+	# loads all of them.
+	my $prog = $*TMPDIR.add("selkie-mcp-load-{$*PID}.raku");
+	LEAVE { unlink $prog if $prog.e }
+	$prog.spurt(
+		%provides.keys.sort.map({ "use $_;\n" }).join ~ "say 'loaded';\n"
+	);
+
+	my $proc = run($*EXECUTABLE, |@incs, $prog.absolute, :out, :err);
+	my $out = $proc.out.slurp(:close).trim;
+	my $err = $proc.err.slurp(:close).trim;
+
+	is $out, 'loaded', "all {%provides.elems} modules load together";
+	is $err, '', 'and load silently';
+};
+
+subtest 'every module carries Pod that names itself' => {
+	plan %fs.elems;
+
+	for %fs.keys.sort -> $mod {
+		my $src = %fs{$mod}.IO.slurp;
+		# `mi6 build` renders these into docs/; a module with no Pod
+		# ships an empty page, and one whose =head1 NAME says something
+		# else ships a page filed under the wrong name.
+		ok $src.contains('=begin pod')
+			&& $src.contains('=end pod')
+			&& $src.contains('=head1 NAME')
+			&& $src.contains($mod),
+			"$mod documents itself";
+	}
+};
+
+subtest 'the umbrella imports nothing, and only the endpoint knows about Cro' => {
+	plan 3;
+
+	# An application that loads Cro at boot pays for it at every boot,
+	# whether or not the user ever switches the MCP server on. The
+	# umbrella is what an app is most likely to `use` casually, so it is
+	# Pod and a constant and not one line more.
+	is-deeply imports-of('lib/Selkie/MCP.rakumod'.IO.slurp), ().List,
+		'Selkie::MCP imports nothing at all';
+
+	my @cro-users = %fs.keys.sort.grep({
+		imports-of(%fs{$_}.IO.slurp).grep(*.starts-with('Cro'))
+	});
+	is-deeply @cro-users.List, ('Selkie::MCP::Endpoint',).List,
+		'and Selkie::MCP::Endpoint is the only module that reaches for Cro';
+
+	my @mcp-users = %fs.keys.sort.grep({
+		imports-of(%fs{$_}.IO.slurp).grep({ .starts-with('MCP::') })
+	});
+	is-deeply @mcp-users.List, ('Selkie::MCP::Endpoint',).List,
+		'the same is true of MCP::Server -- the bridge half is testable '
+		  ~ 'without either';
+};

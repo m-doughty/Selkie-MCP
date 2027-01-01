@@ -1,0 +1,68 @@
+Revision history for Selkie::MCP
+
+{{$NEXT}}
+
+    - Requires Selkie 0.99.0 or later.
+
+    - Requires JSON::Fast 0.21.0 or later (zef:timo). 0.19 (cpan:TIMOTIMO)
+      fails its own tests under the RakuAST compiler frontend that Rakudo
+      2026.09 makes the default, so installing this distribution stopped
+      at that dependency.
+
+    - Initial release: read-only MCP access to a running Selkie
+      application's live state, over loopback Streamable HTTP.
+
+    - Selkie::MCP::Toolkit, the role an application composes to publish
+      tools. Pulls in nothing but the registrar -- no MCP, no Cro, no
+      sockets -- so a toolkit is unit-testable on its own.
+
+    - Selkie::MCP::Registrar, which collects one toolkit's tools under
+      one prefix and validates names, parameter specs and annotation
+      types at registration rather than at start or on the wire. Hands
+      back immutable snapshots.
+
+    - Selkie::MCP::Bridge, the rendezvous between a caller's thread and
+      the Selkie loop thread: park a call, dispatch `selkie-mcp/call`,
+      let the `selkie-mcp/run` effect take the entry by id and run the
+      query inside the tick. Arguments and Promises never travel in the
+      event, so a recorded session carries no user data and a replayed
+      one runs the effect as a no-op. Bounded by a timeout (10s) and a
+      max-in-flight cap (4), with suspend/resume for a shutting-down
+      endpoint. Encodes Hash, List, Str, Numeric and Bool returns into
+      MCP tool results; a query that throws becomes an isError result
+      carrying its message.
+
+    - Selkie::MCP::Endpoint, an MCP::Server behind a constant-time
+      bearer check on a loopback Cro::HTTP::Server. `start` pre-binds
+      the port to fail fast and definitively on a clash, then probes
+      itself with a real server/discover request before reporting
+      `running`; `stop` suspends the bridge first, so parked callers
+      wake at once rather than waiting out their timeout. The same
+      object starts again after it has stopped, which is what an app
+      whose user changes the port in a settings dialog does. Its errors
+      are one line each: the OS reason inside a bind or probe failure is
+      folded onto it, since Winsock's text ends in CRLF and would otherwise
+      split a status line in two (and, in t/04, the TAP stream).
+
+    - Selkie::MCP::Lifecycle, one owner for the endpoint an app
+      starts, stops and moves. `apply` takes what the user wants --
+      enabled or not, on which port -- and does whatever the difference
+      between that and reality requires: a server on the wrong port is
+      stopped before it returns, a start runs on a worker and reports
+      back as an event, and a start that was superseded while it bound
+      is stopped rather than installed. That last one is the whole
+      point: without it, "enable on 7440, change your mind, disable"
+      leaves a listener nothing holds a reference to and a status line
+      that says off. Loads Selkie::MCP::Endpoint by `require`, on the
+      calling thread, the first time a server is actually wanted, so
+      Cro stays off the boot path; `endpoint-factory` and
+      `token-loader` let a test drive every path without a socket.
+
+    - Selkie::MCP::Token: 32 bytes of CSPRNG entropy as hex, from
+      /dev/urandom on POSIX and BCryptGenRandom on Windows, with no
+      fallback to anything weaker; a 0600 token file created on first
+      run and reused after; and a constant-time comparison.
+
+    - Selkie::MCP::Test::Kit, four tools -- echo, boom, slow and count
+      -- that between them reach every branch of the bridge, for
+      proving a consuming application's wiring.

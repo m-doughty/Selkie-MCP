@@ -1,0 +1,521 @@
+=begin pod
+
+=head1 NAME
+
+Selkie::MCP - Expose a running Selkie application's live state to MCP clients over loopback HTTP
+
+=head1 SYNOPSIS
+
+=begin code :lang<raku>
+
+use Selkie::MCP::Bridge;
+use Selkie::MCP::Lifecycle;
+use Selkie::MCP::Registrar;
+use Selkie::MCP::Toolkit;
+
+#| Everything this application is willing to tell an agent about the
+#| document it currently has open. Every query runs on the loop thread,
+#| so it may read anything the UI can read.
+class My::App::Toolkit does Selkie::MCP::Toolkit {
+    has $.workspace is required;
+
+    method default-prefix(--> Str) { 'budget' }
+
+    method register(Selkie::MCP::Registrar:D $registrar) {
+        $registrar.tool: 'summary',
+            description => 'Money left to assign, and how much is overspent.',
+            params      => {
+                period => {
+                    type        => 'string',
+                    description => 'Budget period as YYYY-MM-DD; defaults to the open one',
+                },
+            },
+            query       => -> %args {
+                my $view = $!workspace.view(%args<period>);
+                {
+                    period          => $view.period,
+                    ready_to_assign => $view.ready-to-assign,   # integer pence
+                    overspent_count => $view.overspent.elems,
+                };
+            };
+
+        $registrar.tool: 'periods',
+            description => 'Every budget period this file knows about.',
+            query       => -> %args { { periods => $!workspace.periods } };
+    }
+}
+
+# --- while the app is being built, on the loop thread ---
+my $bridge = Selkie::MCP::Bridge.new;
+$bridge.register($store);
+$bridge.plug(My::App::Toolkit.new(:$workspace));
+
+# --- when the user switches the server on, or moves it, or off ---
+my $mcp = Selkie::MCP::Lifecycle.new(
+    :$bridge,
+    name         => 'myapp:household',
+    version      => '1.0.0',
+    token-path   => $*HOME.add('.myapp/mcp-token'),
+    instructions => { 'Read-only. Integer pence. Call budget_periods first.' },
+);
+
+# Returns at once. A bind, a Cro server and a self-probe are up to a
+# couple of seconds, and they happen on a worker.
+$mcp.apply($store, enabled => True, port => 7440);
+# ...a moment later, from that worker: $store.dispatch('mcp/started',
+#    url => 'http://127.0.0.1:7440/mcp', port => 7440)
+
+$mcp.status;                   # { running => True, port => 7440,
+                               #   url => 'http://127.0.0.1:7440/mcp' }
+
+# Moving it is the same call: the old server is stopped before this
+# returns, so the port is free for the new one.
+$mcp.apply($store, enabled => True, port => 7441);
+
+# --- and on every exit path ---
+LEAVE { $mcp.shutdown }
+
+=end code
+
+=head1 DESCRIPTION
+
+A L<Selkie|https://github.com/m-doughty/Selkie> application knows things
+no file on disk does: which document is open, what the filter is set to,
+what the last recompute produced. C<Selkie::MCP> puts a
+L<Model Context Protocol|https://modelcontextprotocol.io> server in front
+of that, over loopback HTTP, so an agent can ask.
+
+    claude mcp add --transport http myapp http://127.0.0.1:7440/mcp \
+        --header "Authorization: Bearer $(cat ~/.myapp/mcp-token)"
+
+The design problem it solves is a threading one. Every interesting
+answer lives on the Selkie loop thread; every MCP request arrives on a
+Cro thread; and C<Selkie::Store.dispatch> is the only store method that
+may cross between them. So the work is split in two, and the split is
+why this distribution has the shape it does.
+
+    Cro thread                          loop thread
+    ──────────                          ───────────
+    ask('budget_summary', %args)
+      park { id, tool, args, query, vow }
+      store.dispatch('selkie-mcp/call', :id, :tool)
+      await vow, or the timeout ──────► tick: selkie-mcp/call handler
+                                          → effect selkie-mcp/run { id }
+                                        selkie-mcp/run: take(id), run query
+                                          → vow.keep(data) / vow.break(x)
+      ◄── encoded as an MCP tool result ──
+
+=head1 INSTALLATION
+
+=begin code :lang<bash>
+
+zef install Selkie::MCP
+
+=end code
+
+Selkie::MCP depends on L<Selkie|https://github.com/m-doughty/Selkie>,
+L<MCP::Server|https://github.com/m-doughty/MCP-Server>, C<Cro::HTTP> and
+C<JSON::Fast>. Installing Selkie pulls
+L<Notcurses::Native|https://github.com/m-doughty/Notcurses-Native>, which
+ships prebuilt notcurses libraries for the common platforms — see its own
+README if you are on a platform that needs a source build.
+
+=head1 THE MODULES
+
+=item L<Selkie::MCP::Toolkit> — the role B<an application writes>. A
+bundle of tools, each a name, a description, a parameter spec and a query
+closure. Pulls in nothing but the registrar: no MCP, no Cro, no sockets,
+so a toolkit is unit-testable on its own.
+
+=item L<Selkie::MCP::Registrar> — what a toolkit registers into. Applies
+the prefix, validates names, parameters and annotations B<at
+registration>, and hands back immutable snapshots.
+
+=item L<Selkie::MCP::Bridge> — the B<store side>, and the rendezvous.
+Parks a call, dispatches an event, lets the loop thread run the query
+inside an effect. Has no idea HTTP exists, which is what makes it
+testable with a bare C<Selkie::Store> and a C<tick>.
+
+=item L<Selkie::MCP::Endpoint> — the B<network side>. An C<MCP::Server>
+behind a bearer check on a C<Cro::HTTP::Server>, bound to loopback, with
+a C<start> that does not return until the endpoint has answered a request
+from itself.
+
+=item L<Selkie::MCP::Lifecycle> — the B<owner>. One object that knows
+which endpoint should be running given what the user just asked for and
+what is already listening: it stops a server on the wrong port before it
+returns, starts the new one on a worker, and stops a start that was
+superseded while it bound rather than letting it install itself behind
+the user's back.
+
+=item L<Selkie::MCP::Token> — the bearer token: generate, persist,
+compare in constant time.
+
+=item L<Selkie::MCP::Test::Kit> — four tools (C<echo>, C<boom>, C<slow>,
+C<count>) that between them reach every branch of the bridge, for proving
+a consuming application's wiring without writing a real toolkit first.
+
+The umbrella module, C<Selkie::MCP>, is Pod and a version constant. It
+deliberately imports nothing — see L<#Keeping Cro off the boot path>.
+
+=head1 WRITING A TOOLKIT
+
+A toolkit is a class that C<does Selkie::MCP::Toolkit>, holds whatever
+live objects its queries need, and registers tools in one method:
+
+=begin code :lang<raku>
+
+class My::App::Toolkit does Selkie::MCP::Toolkit {
+    has $.workspace is required;
+
+    method default-prefix(--> Str) { 'budget' }
+
+    method register(Selkie::MCP::Registrar:D $registrar) {
+        $registrar.tool: 'accounts',
+            description => 'Every account, with its cleared and working balance.',
+            params      => {
+                include_closed => {
+                    type        => 'boolean',
+                    description => 'Include accounts that have been closed',
+                },
+            },
+            query       => -> %args {
+                my $closed = %args<include_closed> // False;
+                { accounts => $!workspace.accounts(:$closed).map({ .to-hash }).List };
+            };
+    }
+}
+
+=end code
+
+Three rules govern the C<query> closure, and all three follow from
+B<where> it runs — on the loop thread, synchronously, inside a store
+effect:
+
+=item It may read anything the loop thread may read. That is the whole
+point: a workspace, a derived view, a database handle pinned to that
+thread. None of it is reachable from a Cro thread.
+
+=item It must return B<promptly>, and it must return B<plain data> — a
+C<Hash>, C<List>, C<Str>, C<Numeric> or C<Bool>. No C<sleep>, no
+C<await>, no C<start>. The UI is not drawing while a query runs.
+
+=item Throwing is fine, and is the normal way to say "you asked for
+something that does not exist". C«die "no category $id"» reaches the
+model as an C<isError> result carrying that sentence.
+
+=head2 Naming
+
+Tool names reach a model as part of its prompt, so give them prefixes
+that mean something: C<budget_summary> is worth two characters more than
+C<summary>. C<default-prefix> is the toolkit's own answer;
+C«$bridge.plug($kit, prefix => 'other')» overrides it, and
+C«prefix => ''» turns prefixing off.
+
+B<Tool names and result keys are public API the moment a user configures
+a client against them.> Add; do not rename.
+
+=head2 Parameter specs
+
+A parameter is C«{ type, description, required }», and nothing else —
+an unrecognised key is an error rather than something silently dropped
+on the way to the input schema. C<type> is one of C<string>, C<integer>,
+C<number>, C<boolean>, C<array>, C<object>.
+
+=head2 Annotations
+
+Every tool is declared C«readOnlyHint => True, idempotentHint => True,
+destructiveHint => False, openWorldHint => False» unless it says
+otherwise, because that is what a Selkie app's tools overwhelmingly are.
+A tool that writes must say so:
+
+=begin code :lang<raku>
+$registrar.tool: 'archive',
+    description => 'Archive the open document.',
+    annotations => { readOnlyHint => False, destructiveHint => True },
+    query       => -> %args { $!workspace.archive; { archived => True } };
+=end code
+
+Hosts read C<readOnlyHint> and C<idempotentHint> together as a licence
+to run a batch of such calls at once, so declare them only where they are
+true.
+
+=head1 WIRING IT INTO AN APP
+
+Three moments, and they are not the same moment.
+
+=head2 At build time, on the loop thread
+
+Construct the bridge, register it on the store, plug the toolkits. This
+is cheap: nothing is listening, no port is taken, and no Cro is loaded.
+
+=begin code :lang<raku>
+my $bridge = Selkie::MCP::Bridge.new;
+$bridge.register($store);          # must be on the loop thread
+$bridge.plug(My::App::Toolkit.new(:$workspace));
+
+my $mcp = Selkie::MCP::Lifecycle.new(
+    :$bridge,
+    name         => "myapp:{ $doc.name }",
+    version      => My::App.version.Str,
+    token-path   => $*HOME.add('.myapp/mcp-token'),
+    instructions => { My::App::Mcp.instructions($workspace) },
+);
+=end code
+
+Nothing is listening yet, no port is taken, and no Cro has been loaded.
+
+=head2 When the user switches it on, or off, or moves it
+
+One call, from one effect. C<apply> takes what the user wants — enabled
+or not, on which port — and does whatever the difference between that
+and reality requires:
+
+=begin code :lang<raku>
+$store.reg-fx('mcp/apply', -> $st, %params {
+    $mcp.apply($st, enabled => ?%params<enabled>,
+                    port    => %params<port>.Int);
+});
+
+$store.reg-event-fx('mcp/started', -> %cofx, $ev {
+    (db-merge => { app => { mcp => {
+        status => 'running', url => $ev<url>, error => '',
+    } } },);
+});
+
+$store.reg-event-fx('mcp/start-failed', -> %cofx, $ev {
+    (db-merge => { app => { mcp => {
+        status => 'error', error => $ev<error>, url => '',
+    } } },);
+});
+=end code
+
+Stopping is synchronous — a server on the wrong port is closed before
+C<apply> returns, so the socket is free for whatever binds next.
+Starting is not: a bind, a Cro server and a self-probe are up to a couple
+of seconds, and a loop thread that spends them there is a UI that has
+stopped repainting. So a start runs on a worker and reports back the
+only way anything off the loop thread may — by dispatching.
+
+B<Do not hand-roll this with an C<async> effect.> The reason it is a
+class is the race an effect pair cannot express: a toggle-off that
+arrives while a start is still binding has no effect to cancel, and the
+server it was starting comes up a second later with nobody holding a
+reference to it. L<Selkie::MCP::Lifecycle> carries a generation counter
+through the worker for exactly that case.
+
+=head2 On every exit path
+
+=begin code :lang<raku>
+LEAVE { $mcp.shutdown }
+=end code
+
+C<shutdown> stops what is listening and waits — bounded — for what is
+still starting, because that worker is the only thing that can close the
+socket it is about to open. It never throws, it is safe to call twice,
+and it is safe on an application that never switched the server on.
+
+Underneath, C<Endpoint.stop> suspends the bridge first, so parked callers
+wake at once instead of waiting out their timeout on an application that
+has stopped ticking. Killing the process without stopping is safe too —
+the OS reclaims the socket. C<stop> exists for the parked calls, not for
+the port.
+
+=head2 Keeping Cro off the boot path
+
+C<Selkie::MCP::Endpoint> is the only module here that loads Cro, and Cro
+is a heavy load. C<Selkie::MCP::Lifecycle> therefore reaches it with a
+runtime C<require>, the first time a user actually switches the server
+on, so an application that never does never pays for it.
+
+That C<require> runs on the thread that called C<apply> and never on the
+worker: an in-process load racing another thread's normal execution is a
+known MoarVM crash class when the precompiled store is cold, and the
+thread it kills is the process. An application that builds its own
+endpoint instead should do the same:
+
+=begin code :lang<raku>
+# on the loop thread, before the worker is spawned
+my \Endpoint = (require ::('Selkie::MCP::Endpoint'));
+start { Endpoint.new(:$bridge, |%settings).start }
+=end code
+
+The return value of C<require> is captured rather than looked up again
+with C«::('…')», because a C<use> of one module in this distribution
+installs a package stub that a later runtime lookup of another resolves
+against and never finds.
+
+C<Selkie::MCP>, C<Selkie::MCP::Bridge>, C<Selkie::MCP::Lifecycle>,
+C<Selkie::MCP::Registrar>, C<Selkie::MCP::Toolkit> and
+C<Selkie::MCP::Token> are all safe to C<use> at boot.
+
+=head1 CONNECTING CLAUDE CODE
+
+The endpoint speaks 2026-07-28 Streamable HTTP, which is what
+C<claude mcp add --transport http> talks:
+
+=begin code :lang<bash>
+
+claude mcp add --transport http myapp http://127.0.0.1:7440/mcp \
+    --header "Authorization: Bearer $(cat ~/.myapp/mcp-token)"
+
+claude mcp list
+claude -p 'summarise what myapp currently has open'
+
+=end code
+
+Two things are worth knowing:
+
+=item B<One entry per document.> If the application can have two
+documents open at once, run one endpoint per document on its own port
+and register each separately — C<myapp-household> on 7440,
+C<myapp-company> on 7441. Give each C<Selkie::MCP::Endpoint> a C<name>
+that identifies the document, since identical tool names across two
+servers are told apart by the server name.
+
+=item B<The application must be running.> The endpoint lives inside it.
+When the app is closed, the client gets a connection refused; when the
+app is running but wedged, calls come back as C<isError> results naming
+the timeout rather than hanging.
+
+Removing it again:
+
+=begin code :lang<bash>
+
+claude mcp remove myapp
+
+=end code
+
+=head1 THREADING AND LATENCY
+
+Every query runs on the Selkie loop thread, one at a time, inside the
+tick that processed its event. Two consequences:
+
+=item B<The first call after a quiet period can wait about 250 ms.>
+Selkie's idle ladder floors at 4 Hz and nothing wakes the loop on a
+cross-thread dispatch, so a dispatch that arrives just after a tick waits
+for the next one. Store activity lifts the loop back to 30 Hz, so
+follow-up calls are answered in tens of milliseconds. Agents make bursts
+of calls, so this is felt once per burst — and a heartbeat to remove it
+would cost battery all day.
+
+=item B<A slow query stalls the UI.> There is no way around that; it is
+the same thread. C<Selkie::MCP::Bridge> bounds the damage with a
+C<$.timeout> (10 seconds by default) after which the caller is told, and
+a C<$.max-in-flight> cap (4) so a burst of calls is refused fast rather
+than queued into a slow timeout. Neither makes a slow query fast: keep
+queries to reads of already-computed state.
+
+=head1 SECURITY
+
+=item B<Loopback.> The endpoint binds C<127.0.0.1>. If you need it
+reachable from elsewhere, put a reverse proxy with TLS in front and make
+that a deliberate decision with a configuration file behind it.
+
+=item B<A bearer token.> C<127.0.0.1> is not a permission boundary —
+every process running as the user can reach it. C<Selkie::MCP::Token>
+generates 32 CSPRNG bytes on first run, stores them C<0600>, and the
+endpoint compares the offered token in constant time.
+
+=item B<An Origin check.> C<MCP::Server::HTTP> refuses non-loopback
+origins underneath, which is what stops a web page the user has open from
+posting to the port behind their back.
+
+The accepted limit is a process running as the same user that can read
+the token file. That is a single-user loopback design's own boundary.
+
+=head1 RESULT ENCODING
+
+Whatever a query returns is encoded into an MCP tool result:
+
+=item A B<Hash> becomes C<content> (its sorted-key JSON) B<and>
+C<structuredContent> (the typed data).
+=item A B<List> becomes C<content> (its JSON) alone —
+C<structuredContent> is defined as an object.
+=item A B<Str> becomes C<content>, verbatim.
+=item A B<Numeric> or B<Bool> becomes C<content>, stringified.
+=item A query that B<threw> becomes C<content> (the exception's message)
+plus C«isError => True».
+
+Prefer a Hash. A client that understands C<structuredContent> gets typed
+data, and one that does not still gets readable JSON.
+
+=head1 TESTING YOUR WIRING
+
+C<Selkie::MCP::Test::Kit> ships in C<lib/> rather than in C<t/> so a
+consuming application can plug it in and prove its own store ticks, its
+own endpoint authenticates and its own client can reach it, before any
+real toolkit exists:
+
+=begin code :lang<raku>
+
+use Test;
+use Selkie::Store;
+use Selkie::MCP::Bridge;
+use Selkie::MCP::Test::Kit;
+
+my $store  = Selkie::Store.new;
+my $bridge = Selkie::MCP::Bridge.new(timeout => 1);
+$bridge.register($store);
+$bridge.plug(Selkie::MCP::Test::Kit.new);
+
+# A worker asks; this thread plays the loop thread.
+my $call = start { $bridge.ask('kit_echo', %( text => 'hi' )) };
+$store.tick until $call.status !~~ Planned;
+
+is-deeply $call.result<structuredContent>.Hash, { text => 'hi' },
+    'the round trip works';
+
+done-testing;
+
+=end code
+
+C<kit_boom> dies, C<kit_slow> sleeps on the loop thread (for driving a
+timeout), and C<kit_count> counts up (for proving calls are serialised).
+
+A real toolkit needs none of this to be tested: hand it a bare
+C<Selkie::MCP::Registrar> and assert on C<.entries>.
+
+=head1 TROUBLESHOOTING
+
+=item B<C<start> dies naming the port.> Something else is listening —
+often the same application's other window. The message names the port;
+choose another. The pre-bind check is deliberately done before anything
+expensive, and a failed C<start> leaves nothing listening.
+
+=item B<C<start> dies saying the endpoint never answered a discovery
+request.> It bound the port but could not answer through itself. The Cro
+server is stopped before the exception leaves, so nothing is left half
+up.
+
+=item B<Every call comes back "the app did not answer within 10s".> The
+loop thread is not ticking — the application is wedged, or the bridge was
+registered on a store that nothing runs.
+
+=item B<Every call comes back "the MCP bridge is suspended".> C<stop> ran
+and C<start> has not. C<start> resumes the bridge as its first step.
+
+=item B<The client gets 401.> The token in the client's header is not the
+one in the token file. Re-add the server with the current file contents;
+tokens are compared byte for byte, case included.
+
+=item B<The first call of a session feels slow.> Expected: see
+L<#THREADING AND LATENCY>.
+
+=head1 SEE ALSO
+
+=item L<Selkie|https://github.com/m-doughty/Selkie> — the TUI framework this exposes
+=item L<MCP::Server|https://github.com/m-doughty/MCP-Server> — the server framework the endpoint is built on
+=item L<MCP::Client|https://github.com/m-doughty/MCP-Client> — the client used in this distribution's end-to-end tests
+
+=head1 AUTHOR
+
+Matt Doughty <matt@apogee.guru>
+
+=head1 COPYRIGHT AND LICENSE
+
+Copyright 2026 Matt Doughty
+
+This library is free software; you can redistribute it and/or modify it under the Artistic License 2.0.
+
+=end pod

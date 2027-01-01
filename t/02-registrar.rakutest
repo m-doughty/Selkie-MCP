@@ -1,0 +1,201 @@
+use Test;
+use lib 'lib';
+
+use Selkie::MCP::Registrar;
+use Selkie::MCP::Test::Kit;
+use Selkie::MCP::Toolkit;
+
+# The registrar is where a toolkit's mistakes are supposed to become
+# visible, so most of this file is about what it REFUSES. A tool name
+# that reaches MCP::Server malformed is an exception at `start`, three
+# layers away from the line that caused it; one that reaches a client
+# with a mistyped annotation is a tool that quietly never batches. Both
+# are meant to be impossible before this object hands anything on.
+
+plan 8;
+
+#| A registrar with one perfectly ordinary tool on it.
+sub filled(|c --> Selkie::MCP::Registrar) {
+	my $registrar = Selkie::MCP::Registrar.new(|c);
+	$registrar.tool: 'summary',
+		description => 'A summary of something.',
+		query       => -> %args { %( ok => True ) };
+	$registrar;
+}
+
+subtest 'prefixing' => {
+	plan 7;
+
+	is filled(prefix => 'budget').entries[0]<name>, 'budget_summary',
+		'a prefix and the default separator join with an underscore';
+	is filled.entries[0]<name>, 'summary',
+		'no prefix leaves the name alone';
+	is filled(prefix => '').entries[0]<name>, 'summary',
+		'and an empty prefix is the same as none -- the spelling for "off"';
+	is filled(prefix => 'app', sep => '-').entries[0]<name>, 'app-summary',
+		'the separator is configurable';
+
+	is Selkie::MCP::Registrar.new(prefix => 'budget').prefixed('periods'),
+		'budget_periods',
+		'prefixed() is public, for a toolkit naming its own tools in prose';
+	is Selkie::MCP::Registrar.new.prefixed('periods'), 'periods',
+		'and answers honestly when there is no prefix';
+
+	is Selkie::MCP::Test::Kit.new.default-prefix, 'kit',
+		'the shipped test kit prefixes with kit';
+};
+
+subtest 'annotation defaults, and what overrides them' => {
+	plan 4;
+
+	my %default = filled.entries[0]<annotations>;
+	is-deeply %default.Hash, {
+		readOnlyHint    => True,
+		idempotentHint  => True,
+		destructiveHint => False,
+		openWorldHint   => False,
+	}, 'a tool that says nothing is declared read-only and idempotent';
+
+	my $registrar = Selkie::MCP::Registrar.new;
+	$registrar.tool: 'wipe',
+		description => 'Deletes everything.',
+		annotations => { readOnlyHint => False, destructiveHint => True },
+		query       => -> %args { 'gone' };
+
+	my %mixed = $registrar.entries[0]<annotations>;
+	is %mixed<readOnlyHint>, False, 'an explicit value wins';
+	is %mixed<idempotentHint>, True,
+		'and naming two annotations does not throw the other two away';
+
+	$registrar.tool: 'odd',
+		description => 'Carries a hint of its own.',
+		annotations => { myOwnHint => 'whatever' },
+		query       => -> %args { 'ok' };
+	is $registrar.entries[1]<annotations><myOwnHint>, 'whatever',
+		'an unknown annotation key travels untouched -- the object is open';
+};
+
+subtest 'entries are ordered, complete and immutable' => {
+	plan 6;
+
+	my $registrar = Selkie::MCP::Registrar.new(prefix => 'kit');
+	$registrar.tool: 'zebra', description => 'Z.', query => -> %args { 'z' };
+	$registrar.tool: 'alpha', description => 'A.',
+		params => { n => { type => 'integer', description => 'A number' } },
+		query  => -> %args { %args<n> // 0 };
+
+	is $registrar.elems, 2, 'elems counts what was registered';
+	is-deeply $registrar.entries.map(*<name>).List, <kit_zebra kit_alpha>.List,
+		'entries come back in registration order, not sorted';
+
+	my %alpha = $registrar.entries[1];
+	is %alpha<description>, 'A.', 'the description is carried through';
+	is %alpha<params><n><type>, 'integer', 'and so is the parameter spec';
+	is %alpha<query>(%( n => 7 )), 7, 'the query is the callable itself';
+
+	dies-ok { %alpha<params><n><type> = 'string' },
+		'params are frozen all the way down -- a caller cannot reach back in';
+};
+
+subtest 'names that are not MCP tool names are refused' => {
+	plan 6;
+
+	my $registrar = Selkie::MCP::Registrar.new;
+	sub add(Str $name) {
+		$registrar.tool: $name, description => 'x', query => -> %args { 1 };
+	}
+
+	dies-ok { add('') }, 'the empty name is not a name';
+	dies-ok { add('has space') }, 'spaces are not allowed';
+	dies-ok { add('slash/name') }, 'nor are slashes';
+	dies-ok { add('unicode-café') }, 'nor non-ASCII';
+	dies-ok { add('x' x 129) }, '129 characters is one too many';
+	lives-ok { add('x' x 128) }, 'and 128 is exactly enough';
+};
+
+subtest 'a prefix cannot smuggle a bad name past the check' => {
+	plan 4;
+
+	dies-ok { Selkie::MCP::Registrar.new(prefix => 'has space') },
+		'a prefix that is not name-safe is refused at construction';
+	dies-ok { Selkie::MCP::Registrar.new(sep => '/') },
+		'and so is a separator that is not';
+
+	# 100 + 1 + 28 = 129: each half is legal and the result is not.
+	my $long = Selkie::MCP::Registrar.new(prefix => 'p' x 100);
+	my $threw = (try $long.tool(
+		'n' x 28, description => 'x', query => -> %args { 1 },
+	)) // $!;
+	ok $threw ~~ Exception,
+		'a legal name under a legal prefix can still be too long together';
+	ok $threw.message.contains('129'),
+		"and the message says how long it came out: {$threw.message}";
+};
+
+subtest 'a name is registered once' => {
+	plan 3;
+
+	my $registrar = Selkie::MCP::Registrar.new(prefix => 'kit');
+	$registrar.tool: 'echo', description => 'x', query => -> %args { 1 };
+
+	my $threw = (try $registrar.tool(
+		'echo', description => 'y', query => -> %args { 2 },
+	)) // $!;
+	ok $threw ~~ Exception, 'the second registration of a name is an error';
+	ok $threw.message.contains('kit_echo'),
+		'the message names the tool as the wire will see it';
+	is $registrar.elems, 1, 'and the first registration is left intact';
+};
+
+subtest 'parameter specs are validated where they are written' => {
+	plan 8;
+
+	my $registrar = Selkie::MCP::Registrar.new;
+	sub add(Str $name, %params) {
+		$registrar.tool: $name, description => 'x', :%params,
+			query => -> %args { 1 };
+	}
+
+	lives-ok { add('ok-string', { a => { type => 'string' } }) },
+		'a bare type is enough';
+	lives-ok {
+		add('ok-full', {
+			a => { type => 'boolean', description => 'A flag', required => True },
+		})
+	}, 'and so is the full three-key form';
+
+	for <string integer number boolean array object> -> $type {
+		# Registered under distinct names so the duplicate check does not
+		# fire instead of the one under test.
+		$registrar.tool: "t-$type", description => 'x',
+			params => { a => { :$type } }, query => -> %args { 1 };
+	}
+	pass 'every documented JSON Schema type is accepted';
+
+	dies-ok { add('no-type', { a => { description => 'A thing' } }) },
+		'a parameter with no type is refused';
+	dies-ok { add('bad-type', { a => { type => 'str' } }) },
+		'and so is a type nothing understands';
+	dies-ok { add('not-a-hash', { a => 'string' }) },
+		'a spec that is not a Hash is refused';
+
+	my $threw = (try add('stray', { a => { type => 'string', enum => <x y> } })) // $!;
+	ok $threw ~~ Exception && $threw.message.contains('enum'),
+		'an unsupported key is named rather than silently dropped';
+
+	dies-ok { add('bad-required', { a => { type => 'string', required => 'yes' } }) },
+		'a truthy string where a Bool belongs is refused';
+};
+
+subtest 'a mistyped annotation is caught at registration' => {
+	plan 5;
+
+	my $registrar = Selkie::MCP::Registrar.new;
+	for <readOnlyHint destructiveHint idempotentHint openWorldHint> -> $key {
+		dies-ok {
+			$registrar.tool: "t-$key", description => 'x',
+				annotations => { $key => 'true' }, query => -> %args { 1 };
+		}, "$key => 'true' is refused: it reads as set and tests as unset";
+	}
+	is $registrar.elems, 0, 'and none of them made it onto the registrar';
+};

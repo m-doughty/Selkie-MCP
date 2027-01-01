@@ -1,0 +1,210 @@
+use Test;
+use lib 'lib';
+
+use JSON::Fast;
+use Cro::HTTP::Client;
+use MCP::Server::Protocol;
+
+use Selkie::Store;
+use Selkie::Test::Store;
+
+use Selkie::MCP::Bridge;
+use Selkie::MCP::Endpoint;
+use Selkie::MCP::Test::Kit;
+
+# The bearer check, over real HTTP. It is the only thing between a
+# user's live application state and every other process on their
+# machine, so "does the happy path work" is the least of what is asked
+# here: a wrong scheme, a truncated token, a token that is a prefix of
+# the real one and a header with no credentials at all must all be 401,
+# and none of them may reach the MCP endpoint underneath.
+
+plan 6;
+
+constant TOKEN = 'f0e1d2c3b4a5968778695a4b3c2d1e0f';
+constant TIMEOUT = 30;
+
+sub timed($promise, Str:D $what) {
+	await Promise.anyof($promise, Promise.in(TIMEOUT));
+	die "Timed out after {TIMEOUT}s waiting for $what"
+		if $promise.status === Planned;
+	$promise.result;
+}
+
+sub free-port(--> Int) {
+	for ^40 {
+		my $port = (21000 .. 39000).pick;
+		my $probe = try IO::Socket::INET.new(
+			:listen, :localhost<127.0.0.1>, :localport($port),
+		);
+		next unless $probe.defined;
+		try $probe.close;
+		return $port;
+	}
+	die 'Could not find a free loopback port in 40 attempts';
+}
+
+my $store  = mock-store;
+my $bridge = Selkie::MCP::Bridge.new(timeout => 10);
+$bridge.register($store);
+$bridge.plug(Selkie::MCP::Test::Kit.new);
+
+#| Start on a random port, retrying if it turns out to be taken.
+sub boot(--> List) {
+	my $last;
+	for ^5 {
+		my $port = free-port;
+		my $ep = Selkie::MCP::Endpoint.new(
+			:$bridge, name => 'auth-test', version => '1.0.0',
+			token => TOKEN, :$port,
+		);
+		my $threw = (try { $ep.start; Nil }) // $!;
+		return ($ep, $port) without $threw;
+		$last = $threw;
+	}
+	die "Could not start an endpoint on any of 5 ports: {$last.message}";
+}
+
+my ($endpoint, $port) = boot();
+LEAVE { try $endpoint.stop }
+
+my $url = "http://127.0.0.1:$port/mcp";
+
+#| A well-formed modern-era tools/list body: every 2026-07-28 message
+#| carries its protocol version in _meta.
+sub list-body(--> Hash) {
+	%(
+		jsonrpc => '2.0',
+		id      => 1,
+		method  => 'tools/list',
+		params  => %( _meta => %(
+			(META-PROTOCOL-VERSION) => MODERN-PROTOCOL-VERSION,
+		) ),
+	);
+}
+
+#| POST with whatever Authorization header (if any) is asked for, and
+#| hand back the response -- error statuses included, since every one of
+#| them is a case under test.
+sub post(%body = list-body(), Str :$authorization, Str :$method = 'tools/list') {
+	my $client = Cro::HTTP::Client.new(:!persistent);
+	my @headers = (
+		'MCP-Protocol-Version' => MODERN-PROTOCOL-VERSION,
+		'Mcp-Method'           => $method,
+		|($authorization.defined ?? ('Authorization' => $authorization,) !! ()),
+	);
+	timed(
+		$client.post(
+			$url, content-type => 'application/json',
+			body => to-json(%body, :!pretty), :@headers,
+		).then({
+			.status === Kept ?? .result !! do given .cause {
+				when X::Cro::HTTP::Error { .response }
+				default { .rethrow }
+			}
+		}),
+		"a response to a $method POST",
+	);
+}
+
+sub json-of($response) {
+	from-json((timed($response.body-blob, 'a response body')).decode('utf-8'));
+}
+
+subtest 'the right token gets in' => {
+	plan 3;
+
+	my $response = post(authorization => "Bearer {TOKEN}");
+	is $response.status, 200, 'a correct bearer token is accepted';
+
+	my %body = json-of($response);
+	is-deeply %body<result><tools>.map(*<name>).sort.List,
+		<kit_boom kit_count kit_echo kit_slow>.List,
+		'and the request reaches the MCP endpoint underneath';
+	is %body<id>, 1, 'with the JSON-RPC id echoed back';
+};
+
+subtest 'the scheme is matched the way RFC 7235 says' => {
+	plan 3;
+
+	is post(authorization => "bearer {TOKEN}").status, 200,
+		'the scheme is case-insensitive';
+	is post(authorization => "BEARER {TOKEN}").status, 200,
+		'in either direction';
+	is post(authorization => "Bearer  {TOKEN}").status, 200,
+		'and more than one space between scheme and credentials is tolerated';
+};
+
+subtest 'everything else is 401' => {
+	plan 7;
+
+	is post().status, 401, 'no Authorization header at all';
+	is post(authorization => '').status, 401, 'an empty header';
+	is post(authorization => 'Bearer').status, 401, 'a scheme with no credentials';
+	# Not `'Bearer '` with a trailing space: Cro::HTTP::Client refuses to
+	# SEND that (Cro::HTTP::Header rejects a value with trailing
+	# whitespace), so it is not a case this client can put on the wire.
+	is post(authorization => "Bearer{TOKEN}").status, 401,
+		'the credentials glued to the scheme, with no separator';
+	is post(authorization => "Basic {TOKEN}").status, 401, 'the wrong scheme';
+	is post(authorization => TOKEN).status, 401, 'the bare token, unschemed';
+	is post(authorization => "Bearer {TOKEN} extra").status, 401,
+		'anything trailing the credentials';
+};
+
+subtest 'a wrong token is wrong however close it is' => {
+	plan 4;
+
+	is post(authorization => "Bearer {TOKEN.substr(0, 31)}").status, 401,
+		'a token one character short';
+	is post(authorization => "Bearer {TOKEN}0").status, 401,
+		'a token one character long';
+	is post(authorization => "Bearer {TOKEN.uc}").status, 401,
+		'the same token in the wrong case';
+	is post(authorization => 'Bearer ' ~ ('0' x TOKEN.chars)).status, 401,
+		'a token of the right length and none of the right characters';
+};
+
+subtest 'a refusal says so, and says nothing else' => {
+	plan 3;
+
+	my $response = post(authorization => 'Bearer wrong');
+	is $response.status, 401, 'refused';
+
+	my %body = json-of($response);
+	is-deeply %body, { error => 'unauthorized' },
+		'the body is a bare unauthorized marker';
+	nok %body<result>:exists,
+		'and carries nothing from the endpoint it did not reach';
+};
+
+subtest 'the MCP transport is still itself underneath the check' => {
+	plan 2;
+
+	# A GET on the endpoint path, authorised: the 405 proves the request
+	# got past the bearer check and into MCP::Server::HTTP, which is
+	# POST-only. An unauthorised GET is a 401 instead -- the check runs
+	# first, on every method.
+	my $client = Cro::HTTP::Client.new(:!persistent);
+	my $allowed = timed(
+		$client.get($url, headers => [ 'Authorization' => "Bearer {TOKEN}" ]).then({
+			.status === Kept ?? .result !! do given .cause {
+				when X::Cro::HTTP::Error { .response }
+				default { .rethrow }
+			}
+		}),
+		'a response to an authorised GET',
+	);
+	is $allowed.status, 405, 'an authorised GET reaches the POST-only endpoint';
+
+	my $refused = timed(
+		$client.get($url).then({
+			.status === Kept ?? .result !! do given .cause {
+				when X::Cro::HTTP::Error { .response }
+				default { .rethrow }
+			}
+		}),
+		'a response to an unauthorised GET',
+	);
+	is $refused.status, 401, 'and an unauthorised one never gets that far';
+};

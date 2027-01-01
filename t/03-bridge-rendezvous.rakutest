@@ -1,0 +1,412 @@
+use Test;
+use lib 'lib';
+
+use JSON::Fast;
+
+use Selkie::Store;
+use Selkie::Test::Store;
+
+use Selkie::MCP::Bridge;
+use Selkie::MCP::Registrar;
+use Selkie::MCP::Test::Kit;
+use Selkie::MCP::Toolkit;
+
+# The rendezvous, with no HTTP anywhere near it: a worker thread asks, a
+# store tick answers, and the awkward cases -- a query that dies, one
+# that overruns the budget, a call replayed against an empty table, a
+# fifth caller when four are already parked, a suspend landing on parked
+# vows -- are the ones this file is mostly about.
+#
+# The test's own main thread plays the Selkie loop thread: it is the one
+# that calls .tick, which is the one the queries run on. Every await
+# here is bounded, so a rendezvous bug fails a test instead of hanging
+# CI.
+
+plan 13;
+
+constant BUDGET = 20;
+
+#| Wait for a promise, loudly rather than for ever.
+sub timed($promise, Str:D $what, Real :$budget = BUDGET) {
+	await Promise.anyof($promise, Promise.in($budget));
+	die "Timed out after {$budget}s waiting for $what"
+		if $promise.status === Planned;
+	$promise.result;
+}
+
+#| Poll a condition on the calling thread, without ticking. For the
+#| cases where the point is that the store has NOT run yet.
+sub wait-for(&done, Str:D $what, Real :$budget = BUDGET --> Bool) {
+	my $deadline = now + $budget;
+	until done() {
+		die "Timed out after {$budget}s waiting for $what" if now > $deadline;
+		sleep 0.005;
+	}
+	True;
+}
+
+#| Ask from a worker thread and tick the store until the answer lands --
+#| the whole cycle, as an app would run it.
+sub asked($store, $bridge, Str:D $tool, %args = %(), Real :$budget = BUDGET) {
+	my $call = start { $bridge.ask($tool, %args) };
+	my $deadline = now + $budget;
+	while $call.status === Planned {
+		die "Timed out after {$budget}s asking $tool" if now > $deadline;
+		$store.tick;
+		sleep 0.005;
+	}
+	$call.result;
+}
+
+#| A store, a bridge, the shipped test kit, and a list that collects
+#| anything the store reports as an error. Fresh per subtest: a bridge
+#| belongs to one store, and a suspended one stays suspended.
+sub fixture(Real :$timeout = 5, Int :$max-in-flight = 4) {
+	my $store = mock-store;
+	# An Array in a Scalar, not a bare @: list-assigning the return into
+	# `my (..., @errors)` would slurp the rest of the list into it, and
+	# the collector would end up nested one level deep.
+	my $errors = [];
+	$store.set-error-handler(-> $ctx { $errors.push($ctx) });
+	my $bridge = Selkie::MCP::Bridge.new(:$timeout, :$max-in-flight);
+	$bridge.register($store);
+	$bridge.plug(Selkie::MCP::Test::Kit.new);
+	($store, $bridge, $errors);
+}
+
+subtest 'a call goes out on one thread and comes back on another' => {
+	plan 6;
+
+	my ($store, $bridge, $errors) = fixture();
+
+	is $bridge.tools.map(*<name>).sort.List,
+		<kit_boom kit_count kit_echo kit_slow>.List,
+		'the kit is plugged under its default prefix';
+
+	my %result = asked($store, $bridge, 'kit_echo', %( text => 'hello' ));
+
+	nok %result<isError>, 'a successful call is not an error';
+	is-deeply %result<structuredContent>.Hash, { text => 'hello' },
+		'a Hash return travels as structuredContent';
+	is-deeply from-json(%result<content>[0]<text>), { text => 'hello' },
+		'and as JSON text, for a client that does not read structuredContent';
+	is %result<content>[0]<type>, 'text', 'the content block is typed';
+
+	is $bridge.pending-count, 0, 'nothing is left parked afterwards';
+};
+
+subtest 'a query that dies becomes an isError result, not a crash' => {
+	plan 4;
+
+	my ($store, $bridge, $errors) = fixture();
+	my %result = asked($store, $bridge, 'kit_boom');
+
+	is %result<isError>, True, 'the result says so';
+	is %result<content>[0]<text>, 'boom',
+		'and carries the exception message verbatim -- which is how a real '
+		  ~ 'toolkit says "no such category"';
+	is $bridge.pending-count, 0, 'the entry is not left behind';
+	is-deeply $errors.map(*.kind).List, ().List,
+		'and the store reported nothing: this is a normal outcome';
+};
+
+subtest 'queries run one at a time, in order, on the loop thread' => {
+	plan 2;
+
+	my ($store, $bridge, $errors) = fixture();
+	my @seen = (^3).map({ asked($store, $bridge, 'kit_count')<structuredContent><n> });
+
+	is-deeply @seen.List, (1, 2, 3).List,
+		'three calls saw three consecutive counts -- one query per call';
+	is-deeply $errors.map(*.kind).List, ().List, 'and nothing was reported';
+};
+
+subtest 'a query that overruns the budget is answered anyway' => {
+	plan 5;
+
+	# 0.3s budget against a 0.8s query. The sleep happens inside the
+	# tick below, on this thread, which is exactly what a real slow
+	# query does to a real loop thread.
+	my ($store, $bridge, $errors) = fixture(timeout => 0.3);
+
+	my $call = start { $bridge.ask('kit_slow', %( seconds => 0.8 )) };
+	wait-for({ $bridge.pending-count == 1 }, 'the call to be parked');
+
+	my $started = now;
+	$store.tick;
+	ok now - $started >= 0.7, 'the tick really did block for the whole query';
+
+	my %result = timed($call, 'the timed-out call');
+	is %result<isError>, True, 'the caller was told';
+	ok %result<content>[0]<text>.contains('0.3'),
+		"and the message names the budget: {%result<content>[0]<text>}";
+
+	# The query finished after the caller gave up. Keeping a vow nobody
+	# is listening to is a no-op, and the slot must already be free.
+	is $bridge.pending-count, 0, 'the slot was freed when the caller gave up';
+	$store.tick;
+	is-deeply $errors.map(*.kind).List, ().List,
+		'and the late answer disturbed nothing';
+};
+
+subtest 'the run effect is a no-op when nothing is parked under the id' => {
+	plan 4;
+
+	# This is the replay guard. Selkie records off-thread dispatches as
+	# replay roots and re-injects them, so a replayed session WILL run
+	# this effect for a call that finished days ago -- as will a call
+	# that timed out, and one that was suspended out from under it.
+	my ($store, $bridge, $errors) = fixture();
+
+	lives-ok {
+		$store.dispatch('selkie-mcp/call', id => 'mcp-nobody', tool => 'kit_echo');
+		$store.tick;
+	}, 'an id nothing is parked under ticks clean';
+
+	is $bridge.pending-count, 0, 'and parks nothing of its own';
+	is-deeply $errors.map(*.kind).List, ().List,
+		'the store reported no error -- silence is the correct answer';
+
+	# A malformed event is the same case: the effect reads an id and
+	# finds nothing, whatever the id was made of.
+	lives-ok {
+		$store.dispatch('selkie-mcp/call', id => 42, tool => 'kit_echo');
+		$store.tick;
+	}, 'and so does an id that is not even a string';
+};
+
+subtest 'the fifth caller is refused rather than queued' => {
+	plan 6;
+
+	my ($store, $bridge, $errors) = fixture(timeout => 15, max-in-flight => 4);
+
+	# Nothing is ticked, so all four stay parked: the store has not run
+	# a single query yet.
+	my @calls = (^4).map({ start { $bridge.ask('kit_echo', %( text => "c$_" )) } });
+	wait-for({ $bridge.pending-count == 4 }, 'four calls to be parked');
+
+	is $bridge.pending-count, 4, 'four are parked';
+
+	my %fifth = $bridge.ask('kit_echo', %( text => 'too many' ));
+	is %fifth<isError>, True, 'the fifth is refused';
+	ok %fifth<content>[0]<text>.contains('in flight'),
+		"and told why: {%fifth<content>[0]<text>}";
+	ok %fifth<content>[0]<text>.contains('4'), 'the limit is named';
+	is $bridge.pending-count, 4, 'a refusal parks nothing';
+
+	# Release the four, so the subtest does not leave threads waiting.
+	$store.tick for ^4;
+	my @results = @calls.map({ timed($_, 'a parked call') });
+	is @results.grep({ !.<isError> }).elems, 4,
+		'and all four still get their answers';
+};
+
+subtest 'suspend breaks what is parked and refuses what comes after' => {
+	plan 6;
+
+	my ($store, $bridge, $errors) = fixture(timeout => 15);
+
+	my $call = start { $bridge.ask('kit_echo', %( text => 'hi' )) };
+	wait-for({ $bridge.pending-count == 1 }, 'the call to be parked');
+
+	my $at = now;
+	$bridge.suspend('the endpoint is stopping');
+	my %broken = timed($call, 'the suspended call', budget => 5);
+
+	ok now - $at < 1, 'a parked caller is woken in well under a second';
+	is %broken<isError>, True, 'with an error result';
+	is %broken<content>[0]<text>, 'the endpoint is stopping',
+		'carrying the reason it was given';
+
+	ok $bridge.suspended, 'the bridge reports itself suspended';
+	is $bridge.ask('kit_echo', %( text => 'nope' ))<content>[0]<text>,
+		'the endpoint is stopping',
+		'and refuses new calls with the same reason';
+
+	$bridge.resume;
+	nok asked($store, $bridge, 'kit_echo', %( text => 'again' ))<isError>,
+		'resume re-admits';
+};
+
+subtest 'suspend and resume are idempotent' => {
+	plan 4;
+
+	my ($store, $bridge, $errors) = fixture();
+
+	$bridge.resume;
+	nok $bridge.suspended, 'resuming a bridge that was never suspended is fine';
+
+	$bridge.suspend;
+	$bridge.suspend;
+	ok $bridge.suspended, 'suspending twice leaves it suspended';
+	is $bridge.ask('kit_echo', %())<content>[0]<text>,
+		'the MCP bridge is suspended',
+		'and the default reason is used when none was given';
+
+	$bridge.resume;
+	$bridge.resume;
+	nok $bridge.suspended, 'resuming twice leaves it running';
+};
+
+subtest 'refusals that need no store round trip' => {
+	plan 4;
+
+	my ($store, $bridge, $errors) = fixture();
+
+	my %unknown = $bridge.ask('kit_nope', %());
+	is %unknown<isError>, True, 'an unknown tool is refused';
+	ok %unknown<content>[0]<text>.contains('kit_nope'),
+		'naming the tool that was asked for';
+
+	my $unregistered = Selkie::MCP::Bridge.new;
+	$unregistered.plug(Selkie::MCP::Test::Kit.new);
+	my %stranded = $unregistered.ask('kit_echo', %());
+	is %stranded<isError>, True,
+		'a bridge with no store refuses rather than blocking on a dispatch '
+		  ~ 'it cannot make';
+	ok %stranded<content>[0]<text>.contains('store'),
+		"and says what is missing: {%stranded<content>[0]<text>}";
+};
+
+subtest 'registration and plugging are strict about their own mistakes' => {
+	plan 6;
+
+	my $store  = mock-store;
+	my $bridge = Selkie::MCP::Bridge.new;
+
+	$bridge.register($store);
+	lives-ok { $bridge.register($store) },
+		'registering the same store twice is a no-op, not a duplicate handler';
+	dies-ok { $bridge.register(mock-store) },
+		'registering a second, different store is an error';
+
+	$bridge.plug(Selkie::MCP::Test::Kit.new);
+	my $threw = (try $bridge.plug(Selkie::MCP::Test::Kit.new)) // $!;
+	ok $threw ~~ Exception && $threw.message.contains('kit_echo'),
+		'plugging two kits whose names collide is an error naming the tool';
+
+	lives-ok { $bridge.plug(Selkie::MCP::Test::Kit.new, prefix => 'other') },
+		'the same kit under another prefix is fine -- that is what prefixes are for';
+	ok $bridge.tools.map(*<name>).grep(* eq 'other_echo'),
+		'and both are on the bridge';
+
+	isa-ok $bridge.plug(Selkie::MCP::Test::Kit.new, prefix => 'third'),
+		Selkie::MCP::Bridge, 'plug returns the bridge, so plugs chain';
+};
+
+#| Returns whatever it was constructed with, so one kit can cover every
+#| branch of the result encoder.
+class ShapeKit does Selkie::MCP::Toolkit {
+	has %.shapes is required;
+
+	method default-prefix(--> Str) { 'shape' }
+
+	method register(Selkie::MCP::Registrar:D $registrar) {
+		for %!shapes.keys.sort -> $name {
+			my $value = %!shapes{$name};
+			$registrar.tool: $name,
+				description => "Returns a $name.",
+				query       => -> %args { $value };
+		}
+	}
+}
+
+subtest 'every plain-data shape is encoded, and nothing else is' => {
+	plan 7;
+
+	my $store  = mock-store;
+	my $bridge = Selkie::MCP::Bridge.new(timeout => 5);
+	$bridge.register($store);
+	$bridge.plug(ShapeKit.new(shapes => {
+		list    => (1, 'two', True).List,
+		str     => 'a plain string',
+		int     => 42,
+		rat     => 1.5,
+		boolean => True,
+		object  => Selkie::MCP::Registrar.new,
+	}));
+
+	my %list = asked($store, $bridge, 'shape_list');
+	is-deeply from-json(%list<content>[0]<text>), [1, 'two', True],
+		'a List becomes JSON text';
+	nok %list<structuredContent>:exists,
+		'with no structuredContent -- that is defined as an object';
+
+	is asked($store, $bridge, 'shape_str')<content>[0]<text>, 'a plain string',
+		'a Str travels verbatim';
+	is asked($store, $bridge, 'shape_int')<content>[0]<text>, '42',
+		'an Int is stringified';
+	is asked($store, $bridge, 'shape_rat')<content>[0]<text>, '1.5',
+		'and so is a Rat';
+	is asked($store, $bridge, 'shape_boolean')<content>[0]<text>, 'true',
+		'and a Bool';
+
+	my %object = asked($store, $bridge, 'shape_object');
+	ok %object<isError> && %object<content>[0]<text>.contains('Registrar'),
+		'a live object is refused, with its type named -- a toolkit bug '
+		  ~ 'must not reach a client as mangled JSON';
+};
+
+#| Writes into the arguments it is given and reports what it sees, so a
+#| test can prove the parked copy is not the caller's own Hash.
+class MutatingKit does Selkie::MCP::Toolkit {
+	method default-prefix(--> Str) { 'mut' }
+
+	method register(Selkie::MCP::Registrar:D $registrar) {
+		$registrar.tool: 'poke',
+			description => 'Adds a key to its own arguments.',
+			query       => -> %args {
+				%args<added-by-the-query> = True;
+				%( keys => %args.keys.sort.join(',') );
+			};
+	}
+}
+
+subtest 'arguments are copied on the way in' => {
+	plan 3;
+
+	my $store  = mock-store;
+	my $bridge = Selkie::MCP::Bridge.new(timeout => 5);
+	$bridge.register($store);
+	$bridge.plug(MutatingKit.new);
+
+	my %args = text => 'hi', nested => { deep => [1, 2] };
+	my %result = asked($store, $bridge, 'mut_poke', %args);
+
+	is %result<structuredContent><keys>, 'added-by-the-query,nested,text',
+		'the query saw the arguments it was sent';
+	is-deeply %args.keys.sort.List, <nested text>.List,
+		'and the caller\'s own Hash is untouched by what the query did to it';
+	is-deeply %args<nested><deep>.List, (1, 2).List, 'nested data included';
+};
+
+#| A store whose dispatch refuses everything, for the one failure that
+#| must not strand a caller: an app that cannot take the event.
+class RefusingStore is Selkie::Store {
+	method dispatch(Str:D $event, *%payload) {
+		die "this store refuses '$event'";
+	}
+}
+
+subtest 'construction and dispatch failures are loud, and leak nothing' => {
+	plan 6;
+
+	dies-ok { Selkie::MCP::Bridge.new(timeout => 0) },
+		'a zero timeout would refuse every call before the loop saw it';
+	dies-ok { Selkie::MCP::Bridge.new(timeout => -1) },
+		'and so would a negative one';
+	dies-ok { Selkie::MCP::Bridge.new(max-in-flight => 0) },
+		'max-in-flight of zero would refuse everything too';
+
+	my $store  = RefusingStore.new;
+	my $bridge = Selkie::MCP::Bridge.new(timeout => 5);
+	$bridge.register($store);
+	$bridge.plug(Selkie::MCP::Test::Kit.new);
+
+	my $threw = (try $bridge.ask('kit_echo', %( text => 'hi' ))) // $!;
+	ok $threw ~~ Exception,
+		'a dispatch that throws reaches the caller rather than parking it';
+	ok $threw.message.contains('refuses'), 'as itself, not wrapped';
+	is $bridge.pending-count, 0,
+		'and the entry is taken back, so the slot is not lost';
+};

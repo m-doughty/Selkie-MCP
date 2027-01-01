@@ -1,0 +1,241 @@
+use Test;
+use lib 'lib';
+
+use Selkie::Store;
+use Selkie::Test::Store;
+
+use Selkie::MCP::Bridge;
+use Selkie::MCP::Endpoint;
+use Selkie::MCP::Test::Kit;
+
+# What `running` is allowed to mean, and what start and stop owe the
+# caller. The interesting cases are all failure or repetition: a port
+# somebody else already has, a stop that must not wait out a parked
+# call's timeout, and the start/stop/start cycle an app performs every
+# time the user changes the port in a settings dialog.
+#
+# Cro's own restart behaviour is not covered by anything upstream, so it
+# is covered here.
+
+plan 8;
+
+constant TOKEN = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+
+#| A port nothing is listening on right now. Racy by nature -- another
+#| process can take it in the microsecond after the check -- so callers
+#| retry rather than trusting it.
+sub free-port(--> Int) {
+	for ^40 {
+		my $port = (21000 .. 39000).pick;
+		my $probe = try IO::Socket::INET.new(
+			:listen, :localhost<127.0.0.1>, :localport($port),
+		);
+		next unless $probe.defined;
+		try $probe.close;
+		return $port;
+	}
+	die 'Could not find a free loopback port in 40 attempts';
+}
+
+sub fixture(--> List) {
+	my $store  = mock-store;
+	my $bridge = Selkie::MCP::Bridge.new(timeout => 15);
+	$bridge.register($store);
+	$bridge.plug(Selkie::MCP::Test::Kit.new);
+	($store, $bridge);
+}
+
+sub endpoint($bridge, Int $port, *%extra --> Selkie::MCP::Endpoint) {
+	Selkie::MCP::Endpoint.new(
+		:$bridge, name => 'lifecycle-test', version => '1.2.3',
+		token => TOKEN, :$port, |%extra,
+	);
+}
+
+#| Start an endpoint on a random port, retrying if the port turns out to
+#| be taken between the check and the bind.
+sub booted($bridge, *%extra --> List) {
+	my $last;
+	for ^5 {
+		my $port = free-port;
+		my $ep = endpoint($bridge, $port, |%extra);
+		my $threw = (try { $ep.start; Nil }) // $!;
+		return ($ep, $port) without $threw;
+		$last = $threw;
+	}
+	die "Could not start an endpoint on any of 5 random ports: {$last.message}";
+}
+
+subtest 'construction refuses configurations that cannot work' => {
+	plan 9;
+
+	my ($store, $bridge) = fixture();
+
+	dies-ok { endpoint($bridge, 0) },
+		'port 0 would let the OS choose one nobody could find out';
+	dies-ok { endpoint($bridge, -1) }, 'a negative port is not a port';
+	dies-ok { endpoint($bridge, 65_536) }, 'and neither is 65536';
+	lives-ok { endpoint($bridge, 65_535) }, 'but 65535 is';
+
+	dies-ok { endpoint($bridge, 8080, token => '') },
+		'an empty token would make "Bearer " valid -- no authentication at all';
+	dies-ok { endpoint($bridge, 8080, token => 'has a space') },
+		'a token with whitespace cannot travel in an Authorization header';
+	dies-ok { endpoint($bridge, 8080, name => '  ') },
+		'a blank name leaves a client unable to tell two servers apart';
+	dies-ok { endpoint($bridge, 8080, host => '') }, 'a blank host is refused';
+	dies-ok { endpoint($bridge, 8080, path => '///') },
+		'a path that normalises to nothing is refused';
+};
+
+subtest 'url is a function of the configuration, not of the state' => {
+	plan 4;
+
+	my ($store, $bridge) = fixture();
+
+	is endpoint($bridge, 7440).url, 'http://127.0.0.1:7440/mcp',
+		'host, port and path, before anything has been started';
+	is endpoint($bridge, 7440, path => '/mcp/').url,
+		'http://127.0.0.1:7440/mcp',
+		'surrounding slashes are normalised away';
+	is endpoint($bridge, 7440, path => 'api/mcp').url,
+		'http://127.0.0.1:7440/api/mcp',
+		'more than one segment is fine';
+	nok endpoint($bridge, 7440).running,
+		'and a fresh endpoint is not running';
+};
+
+subtest 'start does not return until the endpoint has answered itself' => {
+	plan 3;
+
+	my ($store, $bridge) = fixture();
+	my ($ep, $port) = booted($bridge);
+	LEAVE { try $ep.stop }
+
+	ok $ep.running, 'running is True only after the self-probe succeeded';
+	is $ep.url, "http://127.0.0.1:$port/mcp", 'and the url names the port it took';
+
+	my $threw = (try { $ep.start; Nil }) // $!;
+	ok $threw ~~ Exception && $threw.message.contains('already running'),
+		'starting a running endpoint is an error, not a second listener';
+};
+
+subtest 'stop is idempotent and safe to call on a fresh endpoint' => {
+	plan 3;
+
+	my ($store, $bridge) = fixture();
+
+	lives-ok { endpoint($bridge, free-port).stop },
+		'stopping something that was never started does nothing';
+
+	my ($ep, $port) = booted($bridge);
+	$ep.stop;
+	nok $ep.running, 'stop clears running';
+	lives-ok { $ep.stop }, 'and a second stop is a no-op';
+};
+
+subtest 'the same endpoint object starts again after it has stopped' => {
+	plan 5;
+
+	# An app whose user changes the port in a settings dialog does
+	# exactly this, and Cro's restart cycle is not covered upstream.
+	my ($store, $bridge) = fixture();
+	my ($ep, $port) = booted($bridge);
+
+	$ep.stop;
+	nok $ep.running, 'stopped';
+	ok $bridge.suspended, 'and stopping suspended the bridge';
+
+	lives-ok { $ep.start }, 'the same object starts again on the same port';
+	ok $ep.running, 'and reports itself running';
+	nok $bridge.suspended,
+		'start resumed the bridge -- otherwise it would answer isError to '
+		  ~ 'everything while looking perfectly healthy';
+
+	LEAVE { try $ep.stop }
+};
+
+subtest 'a port somebody else has is refused, by name, and leaves nothing behind' => {
+	plan 6;
+
+	my ($store, $bridge) = fixture();
+	my $port = free-port;
+
+	my $squatter = IO::Socket::INET.new(
+		:listen, :localhost<127.0.0.1>, :localport($port),
+	);
+
+	my $ep = endpoint($bridge, $port);
+	my $threw = (try { $ep.start; Nil }) // $!;
+
+	ok $threw ~~ Exception, 'start refuses a port that is already taken';
+	# The message goes in a diag, and only when an assertion on it fails: in
+	# a description it would put the OS's own text into the TAP stream.
+	ok $threw.message.contains($port.Str), 'and the message names the port'
+		or diag $threw.message;
+	# It is shown on one status line and logged as one. The OS text inside
+	# it ends in CRLF on Windows, which used to split it in two.
+	nok $threw.message.contains(any("\n", "\r")), 'on a single line'
+		or diag $threw.message.raku;
+	nok $ep.running, 'running stays False';
+
+	# The important half: a failed start must not have left a listener,
+	# a half-built Cro server, or anything else holding the port.
+	$squatter.close;
+	my $after = try IO::Socket::INET.new(
+		:listen, :localhost<127.0.0.1>, :localport($port),
+	);
+	ok $after.defined,
+		'and once the squatter goes, the port is free -- the failed start '
+		  ~ 'left nothing listening';
+	try $after.close;
+
+	lives-ok { $ep.start; $ep.stop },
+		'the same endpoint starts cleanly once the port is available';
+};
+
+subtest 'stop wakes a parked call instead of waiting out its timeout' => {
+	plan 4;
+
+	my ($store, $bridge) = fixture();     # 15s bridge timeout
+	my ($ep, $port) = booted($bridge);
+
+	# Parked, and deliberately never ticked: nothing will answer it.
+	my $call = start { $bridge.ask('kit_echo', %( text => 'hi' )) };
+	my $deadline = now + 10;
+	until $bridge.pending-count == 1 {
+		die 'the call never parked' if now > $deadline;
+		sleep 0.005;
+	}
+
+	my $at = now;
+	$ep.stop;
+	my $took = now - $at;
+
+	ok $took < 3, "stop returned in {$took.round(0.01)}s, well inside its budget";
+	nok $ep.running, 'and the endpoint is down';
+
+	await Promise.anyof($call, Promise.in(5));
+	is $call.status, Kept, 'the parked caller was woken';
+	is $call.result<isError>, True,
+		'with an error result rather than a fifteen-second wait';
+};
+
+subtest 'two endpoints can share one bridge, one at a time' => {
+	plan 4;
+
+	# The shape an app takes when the user changes the port: stop the
+	# old endpoint, build a new one on the new port, start it.
+	my ($store, $bridge) = fixture();
+	my ($first, $first-port) = booted($bridge);
+	$first.stop;
+
+	my ($second, $second-port) = booted($bridge);
+	LEAVE { try $second.stop }
+
+	ok $second.running, 'the second endpoint is up';
+	nok $first.running, 'and the first is not';
+	isnt $first-port, $second-port, 'on a different port';
+	nok $bridge.suspended,
+		'the shared bridge is live again -- the second start resumed it';
+};

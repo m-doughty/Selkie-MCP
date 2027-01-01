@@ -1,0 +1,697 @@
+use Test;
+use lib 'lib';
+
+use Selkie::Store;
+use Selkie::Test::Store;
+
+use Selkie::MCP::Bridge;
+use Selkie::MCP::Lifecycle;
+use Selkie::MCP::Test::Kit;
+
+# The owner of the endpoint: what an application asks for, and what the
+# process actually ends up running.
+#
+# Most of this file is about one question -- can a sequence of perfectly
+# ordinary user actions leave a server running that nothing holds a
+# reference to? Switch on, switch off. Change the port. Change it again
+# while the first change is still binding. Quit while one is starting.
+# Every one of those is a window, and the generation counter is what
+# closes them, so every one of them is here.
+#
+# The endpoint is injected rather than mocked at the module level
+# because that is a seam the shipping code has: `endpoint-factory`
+# undefined means the real `Selkie::MCP::Endpoint`, loaded lazily by
+# `require`, and a defined one means Cro is never even loaded. Two
+# subtests at the end cover the undefined case -- one against a real
+# loopback socket, one against a module that will not load.
+
+plan 18;
+
+my constant TOKEN = 'a-token-a-test-made-up';
+
+#| Never written: every fixture stubs the loader. The live subtest at
+#| the end uses a path of its own and cleans it up.
+my $token-path = $*TMPDIR.add("selkie-mcp-lifecycle-{$*PID}-unused-token");
+
+#| Everything the fake endpoints did, in the order they did it, from
+#| whichever thread they were on. A lock rather than a bare Array
+#| because `start` and `stop` genuinely run on worker threads here --
+#| that is the thing under test -- and an unsynchronised push would be a
+#| test that fails once a fortnight.
+my class Recorder {
+	has Lock $!lock = Lock.new;
+	has @!log;
+
+	method note(Str:D $what --> Nil) {
+		$!lock.protect: { @!log.push($what) };
+		Nil
+	}
+	method log(--> List) { $!lock.protect: { @!log.List } }
+}
+
+#| A stand-in for C<Selkie::MCP::Endpoint>: same four methods, no
+#| socket. It can be made to block inside C<start> (the race subtests
+#| hold one there and then change their mind) and to refuse to start at
+#| all (the port-in-use case).
+my class FakeEndpoint {
+	has %.opts;
+	has Recorder:D $.recorder is required;
+    #| When defined, `start` waits for it -- the test's hand on the
+    #| clock.
+	has Promise $.gate;
+    #| When defined, `start` dies with it instead of starting.
+	has Str $.refuse;
+	has Bool $.running = False;
+    #| Which thread built the socket. The whole point of the worker.
+	has $.start-thread is rw;
+
+	method url(--> Str) {
+		"http://{ %!opts<host> }:{ %!opts<port> }/{ %!opts<path> }"
+	}
+
+	method start(--> Nil) {
+		$!start-thread = $*THREAD.id;
+		$!recorder.note("start:{ %!opts<port> }");
+		await $!gate with $!gate;
+		with $!refuse {
+			$!recorder.note("refused:{ %!opts<port> }");
+			die $!refuse;
+		}
+		$!running = True;
+		Nil
+	}
+
+	method stop(--> Nil) {
+		$!recorder.note("stop:{ %!opts<port> }");
+		$!running = False;
+		Nil
+	}
+}
+
+#|( A lifecycle with the endpoint and the token replaced, on a mock
+    store that collects both outcome events and anything the store
+    itself reports as an error. )
+sub fixture(:$gate, :$refuse, :&instructions,
+			Real :$worker-budget --> Hash) {
+	my $recorder = Recorder.new;
+	my $store    = mock-store;
+	my @built;
+	my @started;
+	my @failed;
+	# An Array in a Scalar, not a bare @: the store hands the handler a
+	# context object, and a list-assigned collector would flatten it.
+	my $errors = [];
+	$store.set-error-handler(-> $ctx { $errors.push($ctx) });
+
+	my $mcp = Selkie::MCP::Lifecycle.new(
+		bridge     => Selkie::MCP::Bridge.new,
+		name       => 'lifecycle-test',
+		version    => '4.5.6',
+		:$token-path,
+		token-loader => -> $path { TOKEN },
+		|(&instructions.defined     ?? (:&instructions)   !! ()),
+		|($worker-budget.defined    ?? (:$worker-budget)  !! ()),
+		endpoint-factory => -> %opts {
+			my $ep = FakeEndpoint.new(:%opts, :$recorder,
+									  |($gate.defined   ?? (:$gate)   !! ()),
+									  |($refuse.defined ?? (:$refuse) !! ()));
+			@built.push($ep);
+			$ep;
+		},
+	);
+
+	# The app's half of the contract: the two events a worker dispatches
+	# are events like any other, and a store with no handler for them
+	# would report every answer as unhandled.
+	$store.reg-event-fx('mcp/started', -> %cofx, $ev {
+		@started.push(%( url => $ev<url>, port => $ev<port> ));
+		();
+	});
+	$store.reg-event-fx('mcp/start-failed', -> %cofx, $ev {
+		@failed.push(%( error => $ev<error>, port => $ev<port> ));
+		();
+	});
+
+	{ :$store, :$mcp, :$recorder, :@built, :@started, :@failed, :$errors };
+}
+
+#| A port nothing is listening on right now. Racy by nature -- another
+#| process can take it in the microsecond after the check -- so the
+#| caller retries rather than trusting it.
+sub free-port(--> Int) {
+	for ^40 {
+		my $port = (21000 .. 39000).pick;
+		my $probe = try IO::Socket::INET.new(
+			:listen, :localhost<127.0.0.1>, :localport($port),
+		);
+		next unless $probe.defined;
+		try $probe.close;
+		return $port;
+	}
+	die 'Could not find a free loopback port in 40 attempts';
+}
+
+#| Tick until the fake endpoints have logged $what, or the tries run
+#| out. The only synchronisation an application has with a start worker
+#| is the store, so it is the only one worth testing through.
+sub logged($store, $recorder, Str:D $what --> Bool) {
+	tick-until($store, { $recorder.log.first(* eq $what).defined });
+}
+
+# --- What apply does with what it is given -------------------------------
+
+subtest 'enabling builds an endpoint from the identity it was given' => {
+	plan 10;
+
+	my %f = fixture(instructions => { 'Read-only. Money is pence.' });
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7460);
+
+	ok tick-until(%f<store>, { %f<started>.elems }),
+		'the worker started it and the store heard about it';
+
+	is %f<built>.elems, 1, 'exactly one endpoint was built';
+	my %opts = %f<built>[0].opts;
+	is %opts<port>, 7460, 'on the port that was asked for';
+	is %opts<name>, 'lifecycle-test',
+		'introducing itself by the name the lifecycle carries';
+	is %opts<version>, '4.5.6', 'and the version';
+	is %opts<token>, TOKEN, 'with the bearer token the loader answered';
+	is %opts<instructions>, 'Read-only. Money is pence.',
+		'and the instructions a model reads before it calls anything';
+	is-deeply (%opts<host>, %opts<path>).List, ('127.0.0.1', 'mcp').List,
+		'on loopback, at the default path';
+
+	is-deeply %f<started>[0],
+		%( url => 'http://127.0.0.1:7460/mcp', port => 7460 ),
+		'the started event carries the endpoint\'s own URL and its port';
+	is-deeply %f<mcp>.status,
+		%( running => True, url => 'http://127.0.0.1:7460/mcp',
+		   port => 7460 ),
+		'and the process agrees';
+};
+
+subtest 'a start that fails is reported, and leaves nothing pending' => {
+	plan 5;
+
+	my %f = fixture(refuse => 'port 7461 is already in use');
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7461);
+
+	ok tick-until(%f<store>, { %f<failed>.elems }), 'the failure came back';
+	is %f<failed>[0]<error>, 'port 7461 is already in use',
+		'with the endpoint\'s own words -- which name the port and say '
+		  ~ 'what to do about it';
+	is %f<failed>[0]<port>, 7461,
+		'and the port, so a handler can ignore a stale answer';
+	is-deeply %f<mcp>.status, %( running => False, url => '', port => 0 ),
+		'and nothing is running';
+
+	# A lifecycle that still believed a start was in flight would treat
+	# every later attempt on that port as "already starting" and never
+	# try again -- a server that could not be revived without restarting
+	# the app.
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7461);
+	ok tick-until(%f<store>, { %f<built>.elems == 2 }),
+		'and asking again really does try again';
+};
+
+subtest 'disabling stops it, and stops there' => {
+	plan 4;
+
+	my %f = fixture;
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7462);
+	ok tick-until(%f<store>, { %f<started>.elems }), 'running first';
+
+	%f<mcp>.apply(%f<store>, enabled => False, port => 7462);
+
+	is-deeply %f<recorder>.log, ('start:7462', 'stop:7462'),
+		'the stop is synchronous: it has happened by the time apply has '
+		  ~ 'returned, so the socket is free for whatever binds next';
+	is-deeply %f<mcp>.status, %( running => False, url => '', port => 0 ),
+		'with nothing left running';
+
+	%f<store>.tick for ^5;
+	is %f<started>.elems + %f<failed>.elems, 1,
+		'and switching off announced nothing of its own';
+};
+
+subtest 'changing the port stops the old server before starting the new'
+		=> {
+	plan 4;
+
+	my %f = fixture;
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7463);
+	ok tick-until(%f<store>, { %f<started>.elems }),
+		'running on the first port';
+
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7464);
+	ok tick-until(%f<store>, { %f<started>.elems == 2 }),
+		'and then on the second';
+
+	is-deeply %f<recorder>.log,
+		('start:7463', 'stop:7463', 'start:7464'),
+		'in that order -- a start that overlapped the stop would be a '
+		  ~ 'bind against a socket the old server still holds';
+	is %f<mcp>.status<port>, 7464, 'and what is running is the new one';
+};
+
+subtest 'applying the same settings twice does not restart it' => {
+	plan 3;
+
+	my %f = fixture;
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7465);
+	ok tick-until(%f<store>, { %f<started>.elems }), 'running';
+
+	# A boot event on an app that is already serving, or a settings
+	# dialog saved without changing anything, must not restart a healthy
+	# server.
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7465);
+	%f<store>.tick for ^5;
+
+	is-deeply %f<recorder>.log, ('start:7465',),
+		'the second apply for the same port is a no-op';
+	is %f<started>.elems, 1, 'and announced nothing a second time';
+};
+
+subtest 'switching off when nothing is running does nothing at all' => {
+	plan 2;
+
+	# Nothing is listening and nothing is starting: there is no work in
+	# "make sure the thing that is off is off", and doing it anyway
+	# would bump the generation under a worker that has every right to
+	# land.
+	my %f = fixture;
+	%f<mcp>.apply(%f<store>, enabled => False, port => 7466);
+	%f<store>.tick for ^3;
+
+	is-deeply %f<recorder>.log, ().List, 'nothing was built or stopped';
+	is %f<started>.elems + %f<failed>.elems, 0, 'and nothing announced';
+};
+
+# --- The races ------------------------------------------------------------
+
+subtest 'a start that is superseded while it runs is stopped, silently'
+		=> {
+	plan 6;
+
+	# THE race. The worker is inside `start` -- bound, or about to be --
+	# when the user changes their mind. There is no effect to cancel and
+	# no way to interrupt the bind; the only thing that works is for the
+	# worker to check, when it finally lands, whether anybody still
+	# wants what it built.
+	my $gate = Promise.new;
+	my %f = fixture(:$gate);
+
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7467);
+	ok logged(%f<store>, %f<recorder>, 'start:7467'),
+		'the worker reached the endpoint\'s start';
+
+	%f<mcp>.apply(%f<store>, enabled => False, port => 7467);
+	is-deeply %f<mcp>.status, %( running => False, url => '', port => 0 ),
+		'the lifecycle already answers "nothing is running"';
+
+	$gate.keep(True);
+	ok logged(%f<store>, %f<recorder>, 'stop:7467'),
+		'and when the late start finally lands, it is stopped';
+
+	# Ticked well past the landing: a started event dispatched from the
+	# worker would have been drained by now.
+	%f<store>.tick for ^5;
+	is-deeply %f<started>.List, ().List,
+		'nothing was announced -- a status line must not claim a URL for '
+		  ~ 'a server that was stopped as it opened';
+	is-deeply %f<failed>.List, ().List,
+		'and a start nobody wants any more failing is not news either';
+	is-deeply %f<errors>.map(*.kind).List, ().List,
+		'the store reported nothing: this is a normal outcome';
+};
+
+subtest 'a start superseded by another start lands on the last one' => {
+	plan 4;
+
+	my $gate = Promise.new;
+	my %f = fixture(:$gate);
+
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7468);
+	ok logged(%f<store>, %f<recorder>, 'start:7468'),
+		'the first start is in flight';
+
+	# Second thoughts, still blocked on the same gate: both workers are
+	# now inside `start` at once.
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7469);
+	$gate.keep(True);
+
+	ok tick-until(%f<store>, {
+		%f<recorder>.log.first(* eq 'stop:7468').defined
+			&& %f<mcp>.status<running>
+	}), 'the superseded one is stopped and the current one lands';
+
+	is %f<mcp>.status<port>, 7469,
+		'and what is running is the port asked for last';
+	is-deeply %f<started>.map(*<port>).List, (7469,).List,
+		'with one announcement, for the server that actually exists';
+};
+
+subtest 'shutdown stops what is listening and is safe to repeat' => {
+	plan 5;
+
+	my %f = fixture;
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7470);
+	ok tick-until(%f<store>, { %f<started>.elems }), 'running';
+
+	%f<mcp>.shutdown;
+	is-deeply %f<recorder>.log, ('start:7470', 'stop:7470'),
+		'the endpoint was stopped on the way out';
+	is-deeply %f<mcp>.status, %( running => False, url => '', port => 0 ),
+		'and the lifecycle holds nothing';
+
+	lives-ok { %f<mcp>.shutdown },
+		'a second shutdown -- a LEAVE inside a LEAVE, a quit after a '
+		  ~ 'failed start -- is a no-op rather than a throw';
+
+	my %g = fixture;
+	lives-ok { %g<mcp>.shutdown },
+		'and so is a shutdown on a lifecycle that never started anything';
+};
+
+subtest 'shutdown during a start does not leave the socket open' => {
+	plan 2;
+
+	my $gate = Promise.new;
+	my %f = fixture(:$gate);
+
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7471);
+	ok logged(%f<store>, %f<recorder>, 'start:7471'),
+		'a start is in flight';
+
+	# The quit path, with a worker mid-bind. `shutdown` cannot stop what
+	# is not built yet, so it supersedes it and WAITS: the worker is the
+	# only thing that can close what it is about to open.
+	my $done = start { %f<mcp>.shutdown };
+	$gate.keep(True);
+	await Promise.anyof($done, Promise.in(20));
+
+	is-deeply %f<recorder>.log, ('start:7471', 'stop:7471'),
+		'and the endpoint the worker built was closed before shutdown '
+		  ~ 'returned';
+};
+
+subtest 'shutdown gives up on a wedged worker after its budget' => {
+	plan 5;
+
+	# The same window, with a worker that never lands. Waiting for it
+	# for ever is a quit the user has to kill the terminal to finish, so
+	# the wait is bounded -- and after it, the process is on its way out
+	# and the operating system reclaims the port.
+	my $gate = Promise.new;
+	my %f = fixture(:$gate, worker-budget => 0.5);
+
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7472);
+	ok logged(%f<store>, %f<recorder>, 'start:7472'),
+		'a start is in flight, and staying there';
+
+	my $t0   = now;
+	my $done = start { %f<mcp>.shutdown };
+	await Promise.anyof($done, Promise.in(20));
+	my $waited = now - $t0;
+
+	ok $done.status === Kept, 'shutdown returned rather than hanging';
+	ok $waited >= 0.4,
+		"it waited for the worker first ({ $waited.round(0.01) }s of a "
+		  ~ "0.5s budget)";
+	ok $waited < 10, 'and gave up on it rather than waiting for ever';
+
+	# The worker lands after the process would have exited. It must
+	# still find its generation superseded and close what it opened.
+	$gate.keep(True);
+	ok logged(%f<store>, %f<recorder>, 'stop:7472'),
+		'and the late endpoint is still stopped, not installed';
+};
+
+# --- What the caller is answerable for ------------------------------------
+
+subtest 'construction refuses a configuration that cannot work' => {
+	plan 9;
+
+	sub build(*%extra) {
+		Selkie::MCP::Lifecycle.new(
+			bridge => Selkie::MCP::Bridge.new,
+			name => 'ok', :$token-path, |%extra,
+		);
+	}
+
+	dies-ok { build(name => '  ') },
+		'a blank name leaves a client unable to tell two servers apart';
+	dies-ok { build(version => '') }, 'a blank version is refused';
+	dies-ok { build(host => '') }, 'and so is a blank host';
+	dies-ok { build(path => '///') },
+		'a path that normalises to nothing is refused';
+	dies-ok { build(started-event => '') },
+		'an event name nothing can have a handler for is refused';
+	dies-ok { build(failed-event => '   ') }, 'both of them';
+	dies-ok { build(worker-budget => 0) },
+		'a zero budget would abandon a worker that is mid-bind';
+
+	my $ok = build(path => '/mcp/v1/');
+	is $ok.path, 'mcp/v1',
+		'a path is normalised once, here, so the option hash and the URL '
+		  ~ 'a client is given cannot disagree';
+	lives-ok { build(worker-budget => 0.25) },
+		'a short budget is a choice, and an allowed one';
+};
+
+subtest 'a port that could never bind is refused, and changes nothing'
+		=> {
+	plan 6;
+
+	my %f = fixture;
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7473);
+	ok tick-until(%f<store>, { %f<started>.elems }), 'running';
+
+	dies-ok { %f<mcp>.apply(%f<store>, enabled => True, port => 0) },
+		'port 0 would let the OS choose one nobody could find out';
+	dies-ok { %f<mcp>.apply(%f<store>, enabled => True, port => 65_536) },
+		'and 65536 is not a port';
+	dies-ok { %f<mcp>.apply(%f<store>, enabled => False, port => -1) },
+		'a junk port is a caller\'s bug however it is spelled';
+
+	# The die happens before anything is stopped, deliberately: a
+	# mistyped port must not be able to take a working server down.
+	is-deeply %f<recorder>.log, ('start:7473',),
+		'nothing was stopped or started by any of them';
+	is %f<mcp>.status<port>, 7473, 'and the running server is untouched';
+};
+
+subtest 'the instructions are rebuilt, on the calling thread, per start'
+		=> {
+	plan 6;
+
+	my Int $builds = 0;
+	my $caller-thread;
+	my %f = fixture(instructions => {
+		$caller-thread = $*THREAD.id;
+		"build #{ ++$builds }";
+	});
+
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7474);
+	ok tick-until(%f<store>, { %f<started>.elems }), 'the first start';
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7475);
+	ok tick-until(%f<store>, { %f<started>.elems == 2 }), 'and the second';
+
+	is %f<built>[0].opts<instructions>, 'build #1',
+		'each endpoint got the prose that was current when it started';
+	is %f<built>[1].opts<instructions>, 'build #2',
+		'not the one the first was built with';
+
+	# The whole reason it is a callable: the prose quotes live state,
+	# and live state is read on the loop thread or not at all.
+	is $caller-thread, $*THREAD.id,
+		'evaluated on the thread that called apply';
+	isnt %f<built>[1].start-thread, $*THREAD.id,
+		'while the endpoint itself was built and started on a worker, '
+		  ~ 'which is what keeps a UI repainting through a bind';
+};
+
+subtest 'an app that gives no instructions passes none' => {
+	plan 3;
+
+	my %f = fixture;
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7476);
+	ok tick-until(%f<store>, { %f<started>.elems }), 'it started anyway';
+	ok %f<built>[0].opts<instructions>:exists,
+		'the option is always present, so a factory can rely on its shape';
+	nok %f<built>[0].opts<instructions>.defined,
+		'and undefined, which is what the endpoint reads as "none"';
+};
+
+subtest 'instructions that throw become a start-failed, not a crash' => {
+	plan 5;
+
+	my %f = fixture(instructions => { die 'the workspace is closed' });
+	%f<mcp>.apply(%f<store>, enabled => True, port => 7477);
+	ok tick-until(%f<store>, { %f<failed>.elems }), 'the failure came back';
+
+	like %f<failed>[0]<error>,
+		/'instructions could not be built'/,
+		'saying which half of the start it was';
+	like %f<failed>[0]<error>, /'the workspace is closed'/,
+		'and carrying the reason verbatim';
+	is %f<built>.elems, 0,
+		'nothing was built -- a server with no instructions would be a '
+		  ~ 'server describing a document it cannot read';
+
+	# Same posture as a refused bind: whatever failed, the port must be
+	# askable again.
+	my %g = fixture;
+	%g<mcp>.apply(%g<store>, enabled => True, port => 7477);
+	ok tick-until(%g<store>, { %g<started>.elems }),
+		'and a later attempt on that port is not treated as pending';
+};
+
+# --- The shipping path: no factory, and a real `require` -----------------
+
+#| Delete a scratch tree, precompilation directories and all.
+sub nuke(IO::Path $dir --> Nil) {
+	return unless $dir.e;
+	for $dir.dir -> $entry {
+		$entry.d ?? nuke($entry) !! (try unlink $entry);
+	}
+	try rmdir $dir;
+	Nil
+}
+
+subtest 'with no factory it loads the real endpoint and listens' => {
+	plan 7;
+
+	# The whole shipping path, once: `require` on the calling thread, a
+	# real token file, a real bind, a real self-probe, and a real stop.
+	my $scratch = $*TMPDIR.add("selkie-mcp-lifecycle-live-{$*PID}");
+	$scratch.mkdir;
+	LEAVE nuke($scratch);
+
+	my $store  = mock-store;
+	my $bridge = Selkie::MCP::Bridge.new(timeout => 15);
+	$bridge.register($store);
+	$bridge.plug(Selkie::MCP::Test::Kit.new);
+
+	my @started;
+	my @failed;
+	$store.reg-event-fx('mcp/started', -> %cofx, $ev {
+		@started.push(%( url => $ev<url>, port => $ev<port> )); ();
+	});
+	$store.reg-event-fx('mcp/start-failed', -> %cofx, $ev {
+		@failed.push(~$ev<error>); ();
+	});
+
+	my $mcp = Selkie::MCP::Lifecycle.new(
+		:$bridge,
+		name         => 'lifecycle-live',
+		version      => '1.2.3',
+		token-path   => $scratch.add('mcp-token'),
+		instructions => { 'Read-only, and made up by a test.' },
+	);
+
+	# A port can be taken between the check and the bind, so a failure
+	# is retried on another one rather than failing the file.
+	my Int $port;
+	for ^5 {
+		my Int $try = free-port;
+		$mcp.apply($store, enabled => True, port => $try);
+		tick-until($store, { @started.elems || @failed.elems },
+				   tries => 400);
+		if @started.elems { $port = $try; last }
+		@failed = ();
+	}
+
+	ok $port.defined,
+		'it bound a loopback port'
+		  ~ (@failed ?? ": {@failed.join('; ')}" !! '');
+	is @started[0]<url>, "http://127.0.0.1:{ $port // 0 }/mcp",
+		'and announced the URL its own endpoint reports';
+
+	my %status = $mcp.status;
+	ok %status<running>, 'the process says it is running';
+	is %status<port>, $port, 'on the port that was asked for';
+	ok $scratch.add('mcp-token').e,
+		'the default token loader created the token file';
+
+	$mcp.shutdown;
+	nok $mcp.status<running>, 'and shutdown closed it';
+	is-deeply @failed.List, ().List, 'with nothing reported as a failure';
+};
+
+subtest 'an endpoint module that will not load is a start-failed event'
+		=> {
+	plan 4;
+
+	# The other half of the lazy load. `Selkie::MCP::Endpoint` is
+	# reached by `require`, so "the dist is not installed" and "it will
+	# not compile" are runtime outcomes an application has to be told
+	# about -- not exceptions out of an effect.
+	#
+	# A child process with a scratch repository ahead of this one on the
+	# -I chain is the only honest way to test it: whatever the parent
+	# has loaded, and whether or not this distribution is installed, the
+	# first repository that answers wins.
+	my $scratch = $*TMPDIR.add("selkie-mcp-lifecycle-broken-{$*PID}");
+	my $modules = $scratch.add('Selkie').add('MCP');
+	$modules.mkdir;
+	LEAVE nuke($scratch);
+
+	$modules.add('Endpoint.rakumod').spurt: q:to/BROKEN/;
+        unit class Selkie::MCP::Endpoint;
+        die 'deliberately broken, to reach the load-failure path';
+        BROKEN
+
+	my $prog = $scratch.add('drive.raku');
+	$prog.spurt: q:to/CHILD/;
+        use Selkie::Store;
+        use Selkie::Test::Store;
+
+        use Selkie::MCP::Bridge;
+        use Selkie::MCP::Lifecycle;
+
+        my $store = mock-store;
+        my @said;
+        $store.reg-event-fx('mcp/started', -> %cofx, $ev {
+            @said.push('started: ' ~ ($ev<url> // '')); ();
+        });
+        $store.reg-event-fx('mcp/start-failed', -> %cofx, $ev {
+            @said.push($ev<error> // ''); ();
+        });
+
+        my $mcp = Selkie::MCP::Lifecycle.new(
+            bridge     => Selkie::MCP::Bridge.new,
+            name       => 'load-failure',
+            token-path => $*TMPDIR.add('selkie-mcp-never-written'),
+        );
+        $mcp.apply($store, enabled => True, port => 7999);
+        tick-until($store, { @said.elems });
+
+        say 'SAID: ' ~ (@said[0] // '(nothing was dispatched)');
+        say 'RUNNING: ' ~ ($mcp.status<running> ?? 'yes' !! 'no');
+        CHILD
+
+	# The -I flags this run was started with, so the child finds Selkie
+	# wherever the caller had it -- with the scratch repository first,
+	# which is what makes the broken module the one that answers.
+	my @incs = $*REPO.repo-chain
+		.grep({ .^name eq 'CompUnit::Repository::FileSystem' })
+		.map({ '-I' ~ .prefix.absolute });
+
+	my $proc = run($*EXECUTABLE, '-I' ~ $scratch.absolute, |@incs,
+				   $prog.absolute, :out, :err);
+	my $out = $proc.out.slurp(:close);
+	my $err = $proc.err.slurp(:close);
+
+	diag $err.trim if $err.trim && !$out.contains('SAID: the MCP');
+
+	ok $out.contains('SAID: the MCP server code could not be loaded'),
+		'the app is told, in its own vocabulary, that the server code '
+		  ~ 'is what failed';
+	ok $out.contains('deliberately broken'),
+		'with the loader\'s own reason attached';
+	nok $out.contains('started:'),
+		'and nothing was announced as running';
+	ok $out.contains('RUNNING: no'),
+		'which is also what the lifecycle itself says';
+};
