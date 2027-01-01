@@ -185,4 +185,4 @@ unit module Selkie::MCP;
 #| This distribution's version, for an app that wants to report what it
 #| was built against. Kept in step with C<META6.json> by
 #| C<t/07-distribution.rakutest>, which fails when the two disagree.
-our constant VERSION = v0.2.0;
+our constant VERSION = v0.1.0;
