@@ -113,11 +113,16 @@ jobs:
 
       # Native PowerShell avoids MSYS2 temporary path extraction issues.
       # Notcurses::Native downloads its prebuilt Windows libraries during installation.
+      # Vips::Native 0.7.1 invokes Windows PowerShell 5.1, which must not inherit PowerShell 7 module paths.
       - name: Install Raku dependencies
-        run: zef install --/test --test-depends --deps-only .
+        run: |
+          $env:PSModulePath = $null
+          zef install --/test --test-depends --deps-only .
 
       - name: Verify install
-        run: zef install --/test .
+        run: |
+          $env:PSModulePath = $null
+          zef install --/test .
 
       - name: Install App::Prove6
         run: zef install --/test App::Prove6
