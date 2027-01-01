@@ -103,57 +103,23 @@ jobs:
         raku-version: ['2026.07', '2026.09']
     defaults:
       run:
-        shell: 'msys2 {0}'
+        shell: pwsh
     steps:
       - uses: actions/checkout@v6
 
-      # Rakudo first so msys2 (below) can inherit PATH including raku/zef.
       - uses: Raku/setup-raku@v1
         with:
           raku-version: ${{ matrix.raku-version }}
 
-      # MSYS2 UCRT64 -- native Windows DLLs via mingw-w64 GCC. Upstream
-      # notcurses only supports Windows through this toolchain, and
-      # Notcurses::Native arrives here as a dependency of Selkie.
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          path-type: inherit
-          install: >-
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-ffmpeg
-            mingw-w64-ucrt-x86_64-libdeflate
-            mingw-w64-ucrt-x86_64-libunistring
-            mingw-w64-ucrt-x86_64-ncurses
-            mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-toolchain
-
-      # zef's fallback extractors (tar, unzip) fail on Windows when
-      # handling the mixed-separator temp paths it generates
-      # (`D:\...\tmp/.zef...`) -- Notcurses::Native's tarball never
-      # unpacks. Sidestep by fetching + installing it from source first;
-      # when the deps-only resolver then runs, it sees Notcurses::Native
-      # already satisfied and skips the download.
-      - name: Install Notcurses::Native from source
-        run: |
-          cd ..
-          git clone --depth=1 https://github.com/m-doughty/Notcurses-Native.git
-          cd Notcurses-Native
-          zef install --/test .
-
-      - name: Install remaining Raku dependencies
+      # Native PowerShell avoids MSYS2 temporary path extraction issues.
+      # Notcurses::Native downloads its prebuilt Windows libraries during installation.
+      - name: Install Raku dependencies
         run: zef install --/test --test-depends --deps-only .
 
       - name: Verify install
         run: zef install --/test .
 
-      # pwsh, not the job's msys2 default shell: under MSYS2, TMPDIR=/tmp
-      # makes Rakudo report $*TMPDIR as a Windows path that zef then
-      # extends with forward slashes, and its git/tar extractor plugins
-      # fail on the resulting mixed-separator path.
       - name: Install App::Prove6
-        shell: pwsh
         run: zef install --/test App::Prove6
 
       # The whole suite, not a hand-picked subset. t/01 exercises the
